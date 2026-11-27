@@ -111,7 +111,7 @@ The `identity` category breaks two house patterns on purpose, and both are
 load-bearing:
 
 - **It holds no cloud SDK.** `get_workload_verifier` returns an OIDC JWT
-  verifier plus a JWKS cache. The `identity` extra is `python-jose` + `httpx`
+  verifier plus a JWKS cache. The `identity` extra is `pyjwt` + `httpx`
   and pulls in neither `azure-identity` nor `boto3` — the workload gets its own
   token from its platform, and cloudrift only checks it. `close()` still exists
   so the lifecycle matches every other category.

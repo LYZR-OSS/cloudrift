@@ -21,7 +21,8 @@ import time
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from jose import jwk, jwt
+import jwt
+from jwt.algorithms import RSAAlgorithm
 
 from cloudrift.core.exceptions import (
     IdentityNotConfiguredError,
@@ -48,14 +49,7 @@ def _keypair(kid):
         serialization.PrivateFormat.PKCS8,
         serialization.NoEncryption(),
     ).decode()
-    public_pem = key.public_key().public_bytes(
-        serialization.Encoding.PEM,
-        serialization.PublicFormat.SubjectPublicKeyInfo,
-    ).decode()
-    public_jwk = {
-        k: (v.decode() if isinstance(v, bytes) else v)
-        for k, v in jwk.construct(public_pem, "RS256").to_dict().items()
-    }
+    public_jwk = RSAAlgorithm.to_jwk(key.public_key(), as_dict=True)
     public_jwk.update(kid=kid, use="sig")
     return private_pem, public_jwk
 

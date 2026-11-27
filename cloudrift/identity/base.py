@@ -161,15 +161,21 @@ class OIDCWorkloadVerifier(WorkloadIdentityVerifier):
                 f"The {self.provider} workload identity verifier is not configured"
             )
 
-        from jose import jwt
-        from jose.exceptions import JWTError
+        import jwt
+        from jwt.exceptions import PyJWKError, PyJWTError
 
         try:
             kid = jwt.get_unverified_header(token).get("kid")
-        except JWTError as exc:
+        except PyJWTError as exc:
             raise TokenVerificationError("Token is not a well-formed JWT") from exc
 
-        key = await self._key_for(kid)
+        jwk = await self._key_for(kid)
+
+        try:
+            key = jwt.PyJWK(jwk).key
+        except PyJWKError as exc:
+            logger.warning("Unusable signing key at %s for kid=%s: %s", self.jwks_url, kid, exc)
+            raise TokenVerificationError("Token was signed by an unusable key") from exc
 
         try:
             claims = jwt.decode(
@@ -177,15 +183,15 @@ class OIDCWorkloadVerifier(WorkloadIdentityVerifier):
                 key,
                 algorithms=ALLOWED_ALGORITHMS,
                 issuer=list(self.expected_issuers),
+                leeway=LEEWAY_SEC,
                 options={
                     # Audience is checked by `_principal`, which knows the
                     # provider's conventions; a plain `aud` check is wrong for
                     # providers that put the relying party elsewhere.
                     "verify_aud": False,
-                    "leeway": LEEWAY_SEC,
                 },
             )
-        except JWTError as exc:
+        except PyJWTError as exc:
             logger.warning("%s token rejected: %s", self.provider, exc)
             raise TokenVerificationError("Token is invalid or expired") from exc
 
