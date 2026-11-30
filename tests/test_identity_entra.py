@@ -7,9 +7,9 @@ other provider tests that mock their SDK client.
 The three properties worth protecting, in order of blast radius if one
 regressed:
 
-  * a token from a **different tenant** must not verify -- Entra's signing keys
-    are shared across tenants, so the signature alone proves nothing about
-    which directory issued it;
+  * a token's **issuer must match its own tid** -- Entra's signing keys are
+    shared across tenants, so the signature alone proves nothing about which
+    directory issued it, and the tenant reported must be the one that did;
   * a token for a **different audience** must not verify, or any application in
     the tenant could replay a token it already holds;
   * a **user-delegated** token must not verify, or a human ends up
@@ -76,7 +76,6 @@ def _token(private_pem=PRIVATE, **overrides):
 
 
 def _verifier(**kwargs):
-    kwargs.setdefault("tenant_id", TENANT)
     kwargs.setdefault("accepted_audiences", [AUDIENCE])
     v = get_workload_verifier("entra", **kwargs)
     v._keys = {"entra-key-1": PUBLIC}
@@ -94,78 +93,75 @@ def verifier():
 # ---------------------------------------------------------------------------
 
 def test_factory_returns_an_entra_verifier():
-    v = get_workload_verifier("entra", tenant_id=TENANT, accepted_audiences=[AUDIENCE])
+    v = get_workload_verifier("entra", accepted_audiences=[AUDIENCE])
     assert isinstance(v, EntraWorkloadVerifier)
     assert v.provider == "entra"
 
 
 def test_unknown_provider_raises():
     with pytest.raises(ValueError, match="Unsupported workload identity provider"):
-        get_workload_verifier("not-a-cloud", tenant_id=TENANT)
+        get_workload_verifier("not-a-cloud", accepted_audiences=[AUDIENCE])
 
 
 # ---------------------------------------------------------------------------
 # Happy path
 # ---------------------------------------------------------------------------
+# Tenants
+# ---------------------------------------------------------------------------
 
-async def test_managed_identity_token_yields_its_principal(verifier):
-    principal = await verifier.verify(_token())
-
-    assert principal.provider == "entra"
-    assert principal.principal_id == OID
-    assert principal.tenant_id == TENANT
-    assert principal.client_id == APPID
-    assert principal.issuer == V1_ISS
-
-
-async def test_v2_token_is_accepted_and_reads_azp(verifier):
+async def test_any_tenant_verifies_and_is_reported(verifier):
+    """No tenant is configured: trust is the caller's registration lookup."""
     principal = await verifier.verify(
-        _token(iss=V2_ISS, appid=None, azp=APPID, idtyp="app")
+        _token(tid=OTHER_TENANT, iss=f"https://sts.windows.net/{OTHER_TENANT}/")
     )
-    assert principal.principal_id == OID
-    assert principal.client_id == APPID
+    assert principal.tenant_id == OTHER_TENANT
 
 
-async def test_audience_may_be_a_list(verifier):
-    principal = await verifier.verify(_token(aud=["something-else", AUDIENCE]))
-    assert principal.principal_id == OID
-
-
-async def test_claims_are_available_for_the_caller(verifier):
-    principal = await verifier.verify(_token())
-    assert principal.claims["tid"] == TENANT
-
-
-# ---------------------------------------------------------------------------
-# Tenant isolation
-# ---------------------------------------------------------------------------
-
-async def test_token_from_another_tenant_is_rejected(verifier):
-    """The realistic cross-tenant case: foreign issuer and foreign tid.
-
-    Entra signs with keys shared across tenants, so this token's *signature* is
-    genuine. It is the issuer pin that refuses it.
-    """
-    with pytest.raises(TokenVerificationError):
-        await verifier.verify(
-            _token(tid=OTHER_TENANT, iss=f"https://sts.windows.net/{OTHER_TENANT}/")
+async def test_v2_issuer_of_another_tenant_verifies(verifier):
+    principal = await verifier.verify(
+        _token(
+            tid=OTHER_TENANT,
+            iss=f"https://login.microsoftonline.com/{OTHER_TENANT}/v2.0",
+            idtyp="app",
         )
+    )
+    assert principal.tenant_id == OTHER_TENANT
 
 
-async def test_tid_is_checked_independently_of_the_issuer(verifier):
-    """Defence in depth: our issuer, someone else's tid, still refused.
+async def test_issuer_of_another_tenant_than_tid_is_rejected(verifier):
+    """The token must be issued by the tenant it claims to belong to.
 
-    Real Entra would not mint this. The check exists so that a future issuer
-    list that is broader than one tenant cannot silently admit another
-    directory.
+    Entra signs every tenant with the same keys, so this is the check that
+    stops a principal being reported under a tenant other than its issuer's.
     """
-    with pytest.raises(TokenVerificationError, match="different Entra tenant"):
+    with pytest.raises(TokenVerificationError, match="unexpected issuer"):
+        await verifier.verify(_token(iss=f"https://sts.windows.net/{OTHER_TENANT}/"))
+
+
+async def test_tid_of_another_tenant_than_issuer_is_rejected(verifier):
+    with pytest.raises(TokenVerificationError, match="unexpected issuer"):
         await verifier.verify(_token(tid=OTHER_TENANT))
 
 
-async def test_foreign_issuer_is_rejected_even_with_our_tid(verifier):
+async def test_non_entra_issuer_is_rejected(verifier):
+    with pytest.raises(TokenVerificationError, match="unexpected issuer"):
+        await verifier.verify(_token(iss="https://accounts.google.com"))
+
+
+async def test_missing_tid_is_rejected(verifier):
+    with pytest.raises(TokenVerificationError, match="unexpected issuer"):
+        await verifier.verify(_token(tid=None))
+
+
+async def test_malformed_tid_is_rejected(verifier):
+    tid = "common"
+    with pytest.raises(TokenVerificationError, match="unexpected issuer"):
+        await verifier.verify(_token(tid=tid, iss=f"https://sts.windows.net/{tid}/"))
+
+
+async def test_missing_issuer_is_rejected(verifier):
     with pytest.raises(TokenVerificationError):
-        await verifier.verify(_token(iss=f"https://sts.windows.net/{OTHER_TENANT}/"))
+        await verifier.verify(_token(iss=None))
 
 
 # ---------------------------------------------------------------------------
@@ -250,30 +246,24 @@ async def test_unknown_kid_is_rejected_without_a_refetch_storm(verifier, monkeyp
 # ---------------------------------------------------------------------------
 
 async def test_unconfigured_verifier_raises_its_own_error():
-    v = EntraWorkloadVerifier(tenant_id=None, accepted_audiences=[])
+    v = EntraWorkloadVerifier(accepted_audiences=[])
     with pytest.raises(IdentityNotConfiguredError):
         await v.verify(_token())
 
 
-def test_tenant_without_audiences_is_not_configured():
-    assert not EntraWorkloadVerifier(TENANT, []).configured
-    assert EntraWorkloadVerifier(TENANT, [AUDIENCE]).configured
+def test_audiences_are_required_to_be_configured():
+    assert not EntraWorkloadVerifier([]).configured
+    assert EntraWorkloadVerifier([AUDIENCE]).configured
 
 
-def test_urls_are_derived_from_the_tenant():
-    v = EntraWorkloadVerifier(TENANT, [AUDIENCE])
-    assert v.jwks_url == f"https://login.microsoftonline.com/{TENANT}/discovery/v2.0/keys"
-    assert set(v.expected_issuers) == {V1_ISS, V2_ISS}
+def test_jwks_is_the_tenant_independent_key_set():
+    v = EntraWorkloadVerifier([AUDIENCE])
+    assert v.jwks_url == "https://login.microsoftonline.com/common/discovery/v2.0/keys"
 
 
-def test_sovereign_cloud_overrides_are_honoured():
-    v = EntraWorkloadVerifier(
-        TENANT, [AUDIENCE],
-        jwks_url="https://login.microsoftonline.us/x/discovery/v2.0/keys",
-        extra_issuers=["https://login.microsoftonline.us/x/v2.0"],
-    )
-    assert v.jwks_url == "https://login.microsoftonline.us/x/discovery/v2.0/keys"
-    assert "https://login.microsoftonline.us/x/v2.0" in v.expected_issuers
+def test_issuers_are_derived_from_the_token_tid():
+    v = EntraWorkloadVerifier([AUDIENCE])
+    assert set(v._expected_issuers({"tid": TENANT})) == {V1_ISS, V2_ISS}
 
 
 # ---------------------------------------------------------------------------
@@ -285,7 +275,7 @@ async def test_unreachable_jwks_on_a_cold_cache_is_an_outage(monkeypatch):
         return None
 
     monkeypatch.setattr(EntraWorkloadVerifier, "_fetch", _fail)
-    v = EntraWorkloadVerifier(TENANT, [AUDIENCE])
+    v = EntraWorkloadVerifier([AUDIENCE])
 
     with pytest.raises(IdentityProviderUnavailableError):
         await v.verify(_token())

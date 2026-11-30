@@ -857,28 +857,32 @@ credential is application logic and stays in the application.
 from cloudrift.identity import get_workload_verifier
 
 # Construct once at startup — the signing-key cache lives on the instance.
-verifier = get_workload_verifier(
-    "entra",
-    tenant_id="<entra directory id>",
-    accepted_audiences=["api://my-service"],
-)
+verifier = get_workload_verifier("entra", accepted_audiences=["api://my-service"])
 
 principal = await verifier.verify(bearer_token)
 principal.principal_id   # the managed identity's object id (oid)
-principal.tenant_id      # the Entra tenant
+principal.tenant_id      # the Entra tenant the token was issued by
 principal.client_id      # appid / azp, where the provider distinguishes them
 ```
 
+The verifier is **not pinned to a tenant**. A token's tenant is its own signed
+`tid` claim, and its issuer must be that same tenant's issuer, so the tenant
+reported is the one that issued the token. But anyone can create a tenant and
+obtain genuinely signed tokens for it, so **deciding which tenants and
+principals to trust is yours**: match `(tenant_id, principal_id)` against your
+own registrations, and reject anything unregistered. One verifier then serves
+every tenant you have registered.
+
 `accepted_audiences` is **required**, unlike some OIDC relying parties where it
 is optional. An Entra token with no audience check is just "some token from
-this tenant", which would admit any application in the directory.
+some tenant", issued for any application at all.
 
 Three errors, kept distinct so a service can answer correctly:
 
 | Exception | Meaning | Typical HTTP |
 |---|---|---|
 | `TokenVerificationError` | bad, expired, or non-conforming token | 401 |
-| `IdentityNotConfiguredError` | the verifier was built without a tenant/audience | 503 |
+| `IdentityNotConfiguredError` | the verifier was built without accepted audiences | 503 |
 | `IdentityProviderUnavailableError` | the IdP's signing keys are unreachable | 503 |
 
 The last two are separate from the first on purpose: a forged token and an IdP

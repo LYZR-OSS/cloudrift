@@ -123,26 +123,35 @@ load-bearing:
 `OIDCWorkloadVerifier` in `base.py` owns the JWKS fetch/cache/rotate machinery
 and the rate limit on refetching an unknown `kid` (an unknown kid is also what
 a forged token looks like, so it must not become a fetch storm). A provider
-module supplies only `expected_issuers`, `jwks_url` and `_principal`, where its
+module supplies only `_expected_issuers`, `jwks_url` and `_principal`, where its
 own claim rules live.
 
-`expected_issuers` is a tuple because Entra issues v1.0
-(`sts.windows.net/<tid>/`) and v2.0 (`login.microsoftonline.com/<tid>/v2.0`)
-tokens for the same tenant, chosen by the app registration's
-`accessTokenAcceptedVersion` rather than by the workload. **Issuer pinning is
-the primary cross-tenant control** — Entra's signing keys are shared across
-tenants, so a token from another directory is genuinely signed and only the
-issuer pin refuses it. The `tid` check in `entra.py` is defence in depth behind
-that, not the main gate; don't remove either on the grounds that the other
-covers it.
+`_expected_issuers(claims)` is called **after** signature verification and
+receives the verified claims, so a provider can derive its issuer from the
+token itself. Entra does exactly that: the verifier is **not pinned to a
+tenant**, and a token's `iss` must be the v1.0 (`sts.windows.net/<tid>/`) or
+v2.0 (`login.microsoftonline.com/<tid>/v2.0`) issuer of its **own** `tid`.
+Entra's signing keys are shared across tenants (hence the `common` JWKS), so
+this binding is what guarantees the reported `tenant_id` is the tenant that
+issued the token. Only the public cloud is supported; sovereign clouds (.us /
+.cn) are not implemented yet and would need their own issuer and JWKS hosts —
+still built from the token's `tid`, never a fixed issuer.
+
+Which tenants are *trusted* is deliberately not decided here: anyone can create
+a tenant and get signed tokens for it. The caller must match
+`(tenant_id, principal_id)` against its own registrations. Don't reintroduce a
+configured tenant to "help" — it would make one verifier per tenant and put
+tenant knowledge back into the application's config.
 
 `accepted_audiences` is **mandatory** for Entra (`configured` is False without
 it), unlike audience checks that are optional elsewhere: an unaudienced token
-is just "some token from this tenant" and would admit any app in the directory.
+is just "some token from some tenant" for any application.
 
-When adding AWS (EKS/IRSA) or GCP (GKE Workload Identity), subclass
-`OIDCWorkloadVerifier`, add a `from_*` constructor and a factory branch — the
-base needs no change, which is the point of it being provider-neutral.
+Verifiers are constructed with a plain `__init__`, like the credential-free
+`env`/`file`/`memory` secrets backends: `from_*` names a credential source, and
+a verifier has none. When adding AWS (EKS/IRSA) or GCP (GKE Workload Identity),
+subclass `OIDCWorkloadVerifier` and add a factory branch — the base needs no
+change, which is the point of it being provider-neutral.
 
 ### Errors
 

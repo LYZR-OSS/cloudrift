@@ -112,7 +112,7 @@ class OIDCWorkloadVerifier(WorkloadIdentityVerifier):
     a forged token looks like, and it must not turn into a fetch storm against
     the identity provider.
 
-    Subclasses supply ``provider``, ``configured``, ``expected_issuers`` and
+    Subclasses supply ``provider``, ``configured``, ``_expected_issuers`` and
     ``jwks_url``, and implement ``_principal`` to apply their own claim rules.
     """
 
@@ -126,15 +126,22 @@ class OIDCWorkloadVerifier(WorkloadIdentityVerifier):
     # Subclass contract
     # ------------------------------------------------------------------
 
-    @property
     @abstractmethod
-    def expected_issuers(self) -> tuple[str, ...]:
-        """Every ``iss`` value a token from this provider may carry.
+    def _expected_issuers(self, claims: dict) -> tuple[str, ...]:
+        """Every ``iss`` value this token may carry, given its verified claims.
+
+        Called only after the signature has been checked, so ``claims`` are
+        trustworthy. Taking them lets a provider whose issuer URL embeds the
+        token's own tenant (Entra: ``.../<tid>/v2.0``) derive the issuer from
+        that tenant, so one verifier serves every tenant while each token is
+        still held to its own tenant's issuer. Providers with a fixed issuer
+        ignore the argument.
 
         A tuple rather than a string because a provider may legitimately use
         more than one -- Entra issues v1.0 and v2.0 tokens from different URLs
         for the same tenant, and which one a workload gets is decided by the
-        app registration rather than by the caller.
+        app registration rather than by the caller. Return an empty tuple to
+        reject the token (e.g. it lacks the claim the issuer is built from).
         """
 
     @property
@@ -182,18 +189,25 @@ class OIDCWorkloadVerifier(WorkloadIdentityVerifier):
                 token,
                 key,
                 algorithms=ALLOWED_ALGORITHMS,
-                issuer=list(self.expected_issuers),
                 leeway=LEEWAY_SEC,
                 options={
                     # Audience is checked by `_principal`, which knows the
                     # provider's conventions; a plain `aud` check is wrong for
                     # providers that put the relying party elsewhere.
                     "verify_aud": False,
+                    # Issuer is checked below against `_expected_issuers`, which
+                    # may depend on the (now verified) claims themselves.
+                    "require": ["exp", "iss"],
                 },
             )
         except PyJWTError as exc:
             logger.warning("%s token rejected: %s", self.provider, exc)
             raise TokenVerificationError("Token is invalid or expired") from exc
+
+        issuer = claims.get("iss")
+        if issuer not in self._expected_issuers(claims):
+            logger.warning("%s token from unexpected issuer %s", self.provider, issuer)
+            raise TokenVerificationError("Token was issued by an unexpected issuer")
 
         return self._principal(claims)
 

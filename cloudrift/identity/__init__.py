@@ -16,31 +16,20 @@ def get_workload_verifier(provider: str, **kwargs) -> WorkloadIdentityVerifier:
     Args:
         provider: ``"entra"`` (Microsoft Entra -- Azure managed identity and
             workload identity federation).
-        **kwargs: Provider-specific config, routed to the matching ``from_*``
+        **kwargs: Provider-specific config, passed to the verifier's
             constructor.
 
     Returns:
         A WorkloadIdentityVerifier instance. Construct once at startup and
-        reuse: the signing-key cache lives on the instance.
+        reuse: the signing-key cache lives on the instance. The verifier does
+        not decide which tenants or principals are trusted -- match the
+        returned principal against your own registrations.
 
     Raises:
         ValueError: unknown provider.
 
     Examples:
-        get_workload_verifier(
-            "entra",
-            tenant_id="<directory id>",
-            accepted_audiences=["api://my-service"],
-        )
-
-        # Sovereign cloud
-        get_workload_verifier(
-            "entra",
-            tenant_id="...",
-            accepted_audiences=["api://my-service"],
-            jwks_url="https://login.microsoftonline.us/<tid>/discovery/v2.0/keys",
-            extra_issuers=["https://login.microsoftonline.us/<tid>/v2.0"],
-        )
+        get_workload_verifier("entra", accepted_audiences=["api://my-service"])
 
     Note:
         AWS (EKS/IRSA) and GCP (GKE Workload Identity) issue comparable OIDC
@@ -51,7 +40,7 @@ def get_workload_verifier(provider: str, **kwargs) -> WorkloadIdentityVerifier:
     if provider == "entra":
         from cloudrift.identity.entra import EntraWorkloadVerifier
 
-        return EntraWorkloadVerifier.from_tenant(**kwargs)
+        return EntraWorkloadVerifier(**kwargs)
 
     raise ValueError(f"Unsupported workload identity provider: {provider}")
 
