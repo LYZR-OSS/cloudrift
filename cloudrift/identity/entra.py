@@ -97,12 +97,12 @@ class EntraWorkloadVerifier(OIDCWorkloadVerifier):
         # token from some tenant", issued for any application at all.
         return bool(self._accepted)
 
-    def _expected_issuers(self, claims: dict) -> tuple[str, ...]:
+    def _expected_issuers(self, claims: dict) -> frozenset[str]:
         tid = claims.get("tid")
         if not isinstance(tid, str) or not _TENANT_ID.match(tid):
             logger.warning("Entra token has no usable tid (%r)", tid)
-            return ()
-        return (V1_ISSUER.format(tenant_id=tid), V2_ISSUER.format(tenant_id=tid))
+            return frozenset()
+        return frozenset({V1_ISSUER.format(tenant_id=tid), V2_ISSUER.format(tenant_id=tid)})
 
     @property
     def jwks_url(self) -> str:

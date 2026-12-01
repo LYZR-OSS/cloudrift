@@ -127,7 +127,7 @@ class OIDCWorkloadVerifier(WorkloadIdentityVerifier):
     # ------------------------------------------------------------------
 
     @abstractmethod
-    def _expected_issuers(self, claims: dict) -> tuple[str, ...]:
+    def _expected_issuers(self, claims: dict) -> frozenset[str]:
         """Every ``iss`` value this token may carry, given its verified claims.
 
         Called only after the signature has been checked, so ``claims`` are
@@ -137,10 +137,10 @@ class OIDCWorkloadVerifier(WorkloadIdentityVerifier):
         still held to its own tenant's issuer. Providers with a fixed issuer
         ignore the argument.
 
-        A tuple rather than a string because a provider may legitimately use
+        A set rather than a string because a provider may legitimately use
         more than one -- Entra issues v1.0 and v2.0 tokens from different URLs
         for the same tenant, and which one a workload gets is decided by the
-        app registration rather than by the caller. Return an empty tuple to
+        app registration rather than by the caller. Return an empty set to
         reject the token (e.g. it lacks the claim the issuer is built from).
         """
 
