@@ -134,34 +134,40 @@ async def test_issuer_of_another_tenant_than_tid_is_rejected(verifier):
     Entra signs every tenant with the same keys, so this is the check that
     stops a principal being reported under a tenant other than its issuer's.
     """
+    token = _token(iss=f"https://sts.windows.net/{OTHER_TENANT}/")
     with pytest.raises(TokenVerificationError, match="unexpected issuer"):
-        await verifier.verify(_token(iss=f"https://sts.windows.net/{OTHER_TENANT}/"))
+        await verifier.verify(token)
 
 
 async def test_tid_of_another_tenant_than_issuer_is_rejected(verifier):
+    token = _token(tid=OTHER_TENANT)
     with pytest.raises(TokenVerificationError, match="unexpected issuer"):
-        await verifier.verify(_token(tid=OTHER_TENANT))
+        await verifier.verify(token)
 
 
 async def test_non_entra_issuer_is_rejected(verifier):
+    token = _token(iss="https://accounts.google.com")
     with pytest.raises(TokenVerificationError, match="unexpected issuer"):
-        await verifier.verify(_token(iss="https://accounts.google.com"))
+        await verifier.verify(token)
 
 
 async def test_missing_tid_is_rejected(verifier):
+    token = _token(tid=None)
     with pytest.raises(TokenVerificationError, match="unexpected issuer"):
-        await verifier.verify(_token(tid=None))
+        await verifier.verify(token)
 
 
 async def test_malformed_tid_is_rejected(verifier):
     tid = "common"
+    token = _token(tid=tid, iss=f"https://sts.windows.net/{tid}/")
     with pytest.raises(TokenVerificationError, match="unexpected issuer"):
-        await verifier.verify(_token(tid=tid, iss=f"https://sts.windows.net/{tid}/"))
+        await verifier.verify(token)
 
 
 async def test_missing_issuer_is_rejected(verifier):
+    token = _token(iss=None)
     with pytest.raises(TokenVerificationError):
-        await verifier.verify(_token(iss=None))
+        await verifier.verify(token)
 
 
 # ---------------------------------------------------------------------------
@@ -169,14 +175,16 @@ async def test_missing_issuer_is_rejected(verifier):
 # ---------------------------------------------------------------------------
 
 async def test_token_for_another_resource_is_rejected(verifier):
+    token = _token(aud="api://some-other-service")
     with pytest.raises(TokenVerificationError, match="not issued for this audience"):
-        await verifier.verify(_token(aud="api://some-other-service"))
+        await verifier.verify(token)
 
 
 async def test_graph_token_is_rejected(verifier):
     # The realistic mistake: a workload sends a token it already had.
+    token = _token(aud="https://graph.microsoft.com")
     with pytest.raises(TokenVerificationError):
-        await verifier.verify(_token(aud="https://graph.microsoft.com"))
+        await verifier.verify(token)
 
 
 # ---------------------------------------------------------------------------
@@ -184,18 +192,21 @@ async def test_graph_token_is_rejected(verifier):
 # ---------------------------------------------------------------------------
 
 async def test_delegated_token_is_rejected(verifier):
+    token = _token(scp="user_impersonation")
     with pytest.raises(TokenVerificationError, match="user-delegated"):
-        await verifier.verify(_token(scp="user_impersonation"))
+        await verifier.verify(token)
 
 
 async def test_user_identity_type_is_rejected(verifier):
+    token = _token(idtyp="user")
     with pytest.raises(TokenVerificationError, match="not an application token"):
-        await verifier.verify(_token(idtyp="user"))
+        await verifier.verify(token)
 
 
 async def test_token_without_oid_is_rejected(verifier):
+    token = _token(oid=None)
     with pytest.raises(TokenVerificationError, match="no object id"):
-        await verifier.verify(_token(oid=None))
+        await verifier.verify(token)
 
 
 async def test_app_only_can_be_relaxed_explicitly():
@@ -209,13 +220,15 @@ async def test_app_only_can_be_relaxed_explicitly():
 # ---------------------------------------------------------------------------
 
 async def test_forged_signature_is_rejected(verifier):
+    token = _token(private_pem=OTHER_PRIVATE)
     with pytest.raises(TokenVerificationError, match="invalid or expired"):
-        await verifier.verify(_token(private_pem=OTHER_PRIVATE))
+        await verifier.verify(token)
 
 
 async def test_expired_token_is_rejected(verifier):
+    token = _token(exp=int(time.time()) - 3600)
     with pytest.raises(TokenVerificationError):
-        await verifier.verify(_token(exp=int(time.time()) - 3600))
+        await verifier.verify(token)
 
 
 async def test_malformed_token_is_rejected(verifier):
@@ -247,8 +260,9 @@ async def test_unknown_kid_is_rejected_without_a_refetch_storm(verifier, monkeyp
 
 async def test_unconfigured_verifier_raises_its_own_error():
     v = EntraWorkloadVerifier(accepted_audiences=[])
+    token = _token()
     with pytest.raises(IdentityNotConfiguredError):
-        await v.verify(_token())
+        await v.verify(token)
 
 
 def test_audiences_are_required_to_be_configured():
@@ -277,8 +291,9 @@ async def test_unreachable_jwks_on_a_cold_cache_is_an_outage(monkeypatch):
     monkeypatch.setattr(EntraWorkloadVerifier, "_fetch", _fail)
     v = EntraWorkloadVerifier([AUDIENCE])
 
+    token = _token()
     with pytest.raises(IdentityProviderUnavailableError):
-        await v.verify(_token())
+        await v.verify(token)
 
 
 async def test_cached_keys_survive_a_failed_refetch(verifier, monkeypatch):
