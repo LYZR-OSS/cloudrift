@@ -22,9 +22,9 @@ import time
 import httpx
 import pytest
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 import jwt
-from jwt.algorithms import RSAAlgorithm
+from jwt.algorithms import ECAlgorithm, RSAAlgorithm
 
 from cloudrift.core.exceptions import (
     IdentityNotConfiguredError,
@@ -326,6 +326,41 @@ async def test_malformed_token_is_rejected(verifier):
         await verifier.verify("not-a-jwt")
 
 
+def _ec_keypair(kid):
+    key = ec.generate_private_key(ec.SECP256R1())
+    public_jwk = ECAlgorithm.to_jwk(key.public_key(), as_dict=True)
+    public_jwk.update(kid=kid, use="sig")
+    return key, public_jwk
+
+
+async def test_token_alg_must_match_the_keys_algorithm(verifier):
+    """The header `alg` cannot pick an algorithm the referenced key doesn't use.
+
+    ES256-signed, pointing at the published RSA kid: a bad token, not a crash.
+    """
+    ec_private, _ = _ec_keypair("ec-key")
+    claims = jwt.decode(_token(), options={"verify_signature": False})
+    token = jwt.encode(claims, ec_private, algorithm="ES256", headers={"kid": "entra-key-1"})
+    with pytest.raises(TokenVerificationError, match="invalid or expired"):
+        await verifier.verify(token)
+
+
+async def test_rsa_token_pointing_at_an_ec_key_is_rejected(verifier):
+    _, ec_public = _ec_keypair("ec-key")
+    verifier._keys["ec-key"] = ec_public
+    token = _token(kid="ec-key")
+    with pytest.raises(TokenVerificationError, match="invalid or expired"):
+        await verifier.verify(token)
+
+
+async def test_other_rsa_algorithm_on_an_rs256_key_is_rejected(verifier):
+    """Entra's RSA keys carry no `alg`, so they are RS256 keys; PS256 is refused."""
+    claims = jwt.decode(_token(), options={"verify_signature": False})
+    token = jwt.encode(claims, PRIVATE, algorithm="PS256", headers={"kid": "entra-key-1"})
+    with pytest.raises(TokenVerificationError, match="invalid or expired"):
+        await verifier.verify(token)
+
+
 async def test_unknown_kid_is_rejected_without_a_refetch_storm(verifier, monkeypatch):
     async def _never(self):
         raise AssertionError("rate limit should have suppressed the refetch")
@@ -440,8 +475,9 @@ async def test_non_string_kid_is_skipped_beside_valid_keys(monkeypatch, bad_kid)
         {**PUBLIC, "kty": "XYZ"},
         {**PUBLIC, "n": "!!!"},
         {k: v for k, v in PUBLIC.items() if k != "n"},
+        {**PUBLIC, "alg": ["RS256"]},
     ],
-    ids=["no-kty", "unknown-kty", "bad-n", "no-n"],
+    ids=["no-kty", "unknown-kty", "bad-n", "no-n", "alg-list"],
 )
 async def test_malformed_key_data_is_a_verification_error(monkeypatch, jwk):
     """PyJWK raises InvalidKeyError here, which must not escape as a pyjwt error."""

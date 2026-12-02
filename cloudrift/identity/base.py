@@ -181,17 +181,21 @@ class OIDCWorkloadVerifier(WorkloadIdentityVerifier):
         jwk = await self._key_for(kid)
 
         try:
-            key = jwt.PyJWK(jwk).key
-        except PyJWTError as exc:
-            # The base class on purpose: PyJWK raises InvalidKeyError (not a
-            # PyJWKError) for a bad or missing `kty`, `n`, `e`, ...
+            # Kept as a PyJWK, not unwrapped to `.key`: decode then binds the
+            # token to this key's algorithm and refuses a header `alg` that
+            # does not match it, instead of letting the header pick.
+            signing_key = jwt.PyJWK(jwk)
+        except (PyJWTError, TypeError, ValueError) as exc:
+            # PyJWK raises InvalidKeyError (not a PyJWKError) for a bad or
+            # missing `kty`, `n`, `e`, ..., and a plain TypeError for a
+            # non-string `alg`.
             logger.warning("Unusable signing key at %s for kid=%s: %s", self.jwks_url, kid, exc)
             raise TokenVerificationError("Token was signed by an unusable key") from exc
 
         try:
             claims = jwt.decode(
                 token,
-                key,
+                signing_key,
                 algorithms=ALLOWED_ALGORITHMS,
                 leeway=LEEWAY_SEC,
                 options={
