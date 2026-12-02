@@ -394,8 +394,12 @@ async def test_cold_cache_fetches_the_common_jwks_and_verifies(monkeypatch):
         httpx.Response(200, json={"keys": []}),
         httpx.Response(200, json={"keys": [{**PUBLIC, "use": "enc"}]}),
         httpx.Response(200, json={"keys": [{k: v for k, v in PUBLIC.items() if k != "kid"}]}),
+        httpx.Response(200, json={"keys": [{**PUBLIC, "kid": ["entra-key-1"]}]}),
     ],
-    ids=["non-2xx", "non-json", "non-object", "keys-not-list", "no-keys", "enc-only", "no-kid"],
+    ids=[
+        "non-2xx", "non-json", "non-object", "keys-not-list", "no-keys", "enc-only",
+        "no-kid", "kid-not-string",
+    ],
 )
 async def test_unusable_jwks_on_a_cold_cache_is_an_outage(monkeypatch, response):
     _serve_jwks(monkeypatch, lambda request: response)
@@ -414,6 +418,39 @@ async def test_encryption_keys_are_skipped_beside_signing_keys(monkeypatch):
     await v.verify(_token())
 
     assert set(v._keys) == {"entra-key-1"}
+
+
+@pytest.mark.parametrize("bad_kid", [["entra-key-1"], {"id": "entra-key-1"}, 7])
+async def test_non_string_kid_is_skipped_beside_valid_keys(monkeypatch, bad_kid):
+    """One malformed entry must not crash the fetch or discard the good keys."""
+    requested = _serve_jwks(monkeypatch, _jwks({**PUBLIC, "kid": bad_kid}, PUBLIC))
+    v = EntraWorkloadVerifier([AUDIENCE])
+
+    principal = await v.verify(_token())
+
+    assert principal.principal_id == OID
+    assert set(v._keys) == {"entra-key-1"}
+    assert len(requested) == 1
+
+
+@pytest.mark.parametrize(
+    "jwk",
+    [
+        {k: v for k, v in PUBLIC.items() if k != "kty"},
+        {**PUBLIC, "kty": "XYZ"},
+        {**PUBLIC, "n": "!!!"},
+        {k: v for k, v in PUBLIC.items() if k != "n"},
+    ],
+    ids=["no-kty", "unknown-kty", "bad-n", "no-n"],
+)
+async def test_malformed_key_data_is_a_verification_error(monkeypatch, jwk):
+    """PyJWK raises InvalidKeyError here, which must not escape as a pyjwt error."""
+    _serve_jwks(monkeypatch, _jwks(jwk))
+    v = EntraWorkloadVerifier([AUDIENCE])
+
+    token = _token()
+    with pytest.raises(TokenVerificationError, match="unusable key"):
+        await v.verify(token)
 
 
 async def test_key_rotation_refetches_and_verifies(monkeypatch):
@@ -461,6 +498,25 @@ async def test_cold_cache_outage_does_not_become_a_fetch_storm(monkeypatch):
 
     assert all(isinstance(r, IdentityProviderUnavailableError) for r in results)
     assert len(requested) == 1
+
+
+async def test_attempt_is_stamped_even_if_the_fetch_raises(monkeypatch):
+    """The refetch interval must hold however the attempt ends."""
+    attempts = 0
+
+    async def _boom(self):
+        nonlocal attempts
+        attempts += 1
+        raise RuntimeError("unexpected")
+
+    monkeypatch.setattr(EntraWorkloadVerifier, "_fetch", _boom)
+    v = EntraWorkloadVerifier([AUDIENCE])
+
+    tokens = [_token() for _ in range(10)]
+    results = await asyncio.gather(*(v.verify(t) for t in tokens), return_exceptions=True)
+
+    assert attempts == 1
+    assert sum(isinstance(r, IdentityProviderUnavailableError) for r in results) == 9
 
 
 async def test_cold_cache_retries_once_the_interval_has_passed(monkeypatch):

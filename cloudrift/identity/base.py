@@ -171,7 +171,7 @@ class OIDCWorkloadVerifier(WorkloadIdentityVerifier):
             )
 
         import jwt
-        from jwt.exceptions import PyJWKError, PyJWTError
+        from jwt.exceptions import PyJWTError
 
         try:
             kid = jwt.get_unverified_header(token).get("kid")
@@ -182,7 +182,9 @@ class OIDCWorkloadVerifier(WorkloadIdentityVerifier):
 
         try:
             key = jwt.PyJWK(jwk).key
-        except PyJWKError as exc:
+        except PyJWTError as exc:
+            # The base class on purpose: PyJWK raises InvalidKeyError (not a
+            # PyJWKError) for a bad or missing `kty`, `n`, `e`, ...
             logger.warning("Unusable signing key at %s for kid=%s: %s", self.jwks_url, kid, exc)
             raise TokenVerificationError("Token was signed by an unusable key") from exc
 
@@ -256,10 +258,13 @@ class OIDCWorkloadVerifier(WorkloadIdentityVerifier):
                     f"Could not fetch signing keys from {self.jwks_url}"
                 )
 
-            keys = await self._fetch()
-            # Stamped when the attempt ends, so the interval is measured from
-            # the failure that callers queued behind it actually observed.
-            self._last_attempt = time.monotonic()
+            try:
+                keys = await self._fetch()
+            finally:
+                # Stamped when the attempt ends -- however it ends -- so the
+                # interval is measured from the failure that callers queued
+                # behind it actually observed.
+                self._last_attempt = time.monotonic()
             if keys is None:
                 if not self._keys:
                     raise IdentityProviderUnavailableError(
@@ -294,7 +299,10 @@ class OIDCWorkloadVerifier(WorkloadIdentityVerifier):
             jwk["kid"]: jwk
             for jwk in raw_keys
             if isinstance(jwk, dict)
-            and jwk.get("kid")
+            # A non-string kid (list, object) is unusable as a cache key; skip
+            # that entry rather than discard the valid keys beside it.
+            and isinstance(jwk.get("kid"), str)
+            and jwk["kid"]
             # Issuers publish encryption keys next to signing keys; only the
             # latter can verify a token.
             and jwk.get("use", "sig") == "sig"
