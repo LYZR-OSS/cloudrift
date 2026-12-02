@@ -32,7 +32,7 @@ from cloudrift.core.exceptions import (
     TokenVerificationError,
 )
 from cloudrift.identity import get_workload_verifier
-from cloudrift.identity.base import JWKS_MIN_REFETCH_INTERVAL_SEC
+from cloudrift.identity.base import JWKS_CACHE_TTL_SEC, JWKS_MIN_REFETCH_INTERVAL_SEC
 from cloudrift.identity.entra import DEFAULT_JWKS_URL, EntraWorkloadVerifier
 
 TENANT = "11111111-1111-1111-1111-111111111111"
@@ -109,6 +109,15 @@ def _serve_jwks(monkeypatch, handler):
 
     monkeypatch.setattr(httpx, "AsyncClient", client)
     return requested
+
+
+def _stale():
+    """A `_fetched_at` older than the cache TTL.
+
+    Relative to the clock rather than 0.0: `time.monotonic()` counts from boot
+    on Linux, so on a freshly booted CI runner 0.0 is still within the TTL.
+    """
+    return time.monotonic() - JWKS_CACHE_TTL_SEC - 1
 
 
 def _jwks(*keys):
@@ -424,7 +433,7 @@ async def test_key_rotation_refetches_and_verifies(monkeypatch):
 async def test_expired_cache_is_refreshed(monkeypatch):
     requested = _serve_jwks(monkeypatch, _jwks(PUBLIC))
     v = _verifier()
-    v._fetched_at = 0.0  # older than the TTL
+    v._fetched_at = _stale()
 
     await v.verify(_token())
 
@@ -486,14 +495,19 @@ async def test_unreachable_jwks_on_a_cold_cache_is_an_outage(monkeypatch):
 
 async def test_cached_keys_survive_a_failed_refetch(verifier, monkeypatch):
     """A brief IdP outage must not fail requests we can already verify."""
+    attempts = 0
+
     async def _fail(self):
+        nonlocal attempts
+        attempts += 1
         return None
 
     monkeypatch.setattr(EntraWorkloadVerifier, "_fetch", _fail)
-    verifier._fetched_at = 0.0  # force the cache to look stale
+    verifier._fetched_at = _stale()
 
     principal = await verifier.verify(_token())
     assert principal.principal_id == OID
+    assert attempts == 1  # the refresh was tried, failed, and the cache served
 
 
 async def test_close_is_safe(verifier):
