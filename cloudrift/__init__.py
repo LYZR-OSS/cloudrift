@@ -10,6 +10,7 @@ from cloudrift.crypto import get_crypto
 from cloudrift.pubsub import get_pubsub
 from cloudrift.email import get_email
 from cloudrift.sandbox import get_sandbox
+from cloudrift.identity import get_workload_verifier
 
 try:
     __version__ = version("lyzr-cloudrift")
@@ -28,4 +29,5 @@ __all__ = [
     "get_pubsub",
     "get_email",
     "get_sandbox",
+    "get_workload_verifier",
 ]

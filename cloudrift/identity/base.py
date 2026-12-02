@@ -119,7 +119,9 @@ class OIDCWorkloadVerifier(WorkloadIdentityVerifier):
     def __init__(self) -> None:
         self._keys: dict[str, dict] = {}
         self._fetched_at = 0.0
-        self._last_attempt = 0.0
+        # monotonic time of the last fetch attempt, successful or not; None
+        # until the first one.
+        self._last_attempt: Optional[float] = None
         self._lock = asyncio.Lock()
 
     # ------------------------------------------------------------------
@@ -238,14 +240,26 @@ class OIDCWorkloadVerifier(WorkloadIdentityVerifier):
                 return
 
             now = time.monotonic()
-            if self._keys and now - self._last_attempt < JWKS_MIN_REFETCH_INTERVAL_SEC:
-                # Rate limit only once we have *some* keys: a cold cache must
-                # always be allowed to fill, or the first request after boot
-                # would fail for no reason.
-                return
+            recently_attempted = (
+                self._last_attempt is not None
+                and now - self._last_attempt < JWKS_MIN_REFETCH_INTERVAL_SEC
+            )
+            if recently_attempted:
+                if self._keys:
+                    # Serve what we have; an unknown kid inside the interval is
+                    # refused by the caller rather than refetched.
+                    return
+                # Cold cache and the last attempt failed moments ago (callers
+                # that queued on the lock behind it land here). Fail fast
+                # instead of each one waiting out another fetch timeout.
+                raise IdentityProviderUnavailableError(
+                    f"Could not fetch signing keys from {self.jwks_url}"
+                )
 
-            self._last_attempt = now
             keys = await self._fetch()
+            # Stamped when the attempt ends, so the interval is measured from
+            # the failure that callers queued behind it actually observed.
+            self._last_attempt = time.monotonic()
             if keys is None:
                 if not self._keys:
                     raise IdentityProviderUnavailableError(
@@ -270,9 +284,15 @@ class OIDCWorkloadVerifier(WorkloadIdentityVerifier):
             logger.exception("Could not fetch JWKS from %s", self.jwks_url)
             return None
 
+        raw_keys = payload.get("keys") if isinstance(payload, dict) else None
+        if not isinstance(raw_keys, list):
+            # Valid JSON but not a JWKS -- e.g. a proxy or captive portal answer.
+            logger.error("Response from %s is not a JWKS document", self.jwks_url)
+            return None
+
         keys = {
             jwk["kid"]: jwk
-            for jwk in (payload.get("keys") or [])
+            for jwk in raw_keys
             if isinstance(jwk, dict)
             and jwk.get("kid")
             # Issuers publish encryption keys next to signing keys; only the
@@ -293,8 +313,15 @@ def normalize_audiences(audiences: Optional[Iterable[str]]) -> set[str]:
 
 
 def presented_audiences(claims: dict) -> set[str]:
-    """The `aud` values on a token, whether it carried a string or a list."""
+    """The `aud` values on a token, whether it carried a string or a list.
+
+    Any other shape -- a number, an object, a list holding non-strings -- yields
+    no audiences, so the token fails the audience check with a
+    ``TokenVerificationError`` instead of a raw ``TypeError``.
+    """
     raw = claims.get("aud")
     if isinstance(raw, str):
         return {raw}
-    return set(raw or [])
+    if isinstance(raw, list) and all(isinstance(a, str) for a in raw):
+        return set(raw)
+    return set()

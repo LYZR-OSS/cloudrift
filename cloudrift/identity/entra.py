@@ -57,7 +57,9 @@ V2_ISSUER = "https://login.microsoftonline.com/{tenant_id}/v2.0"
 # keys, which is why the issuer -- not the key -- carries the tenant.
 DEFAULT_JWKS_URL = "https://login.microsoftonline.com/common/discovery/v2.0/keys"
 
-_TENANT_ID = re.compile(r"^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$")
+# Entra tenant and object ids are GUIDs. Matched with `fullmatch`: `$` would
+# also accept a trailing newline, and these values become registration keys.
+_GUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 
 
 class EntraWorkloadVerifier(OIDCWorkloadVerifier):
@@ -99,7 +101,7 @@ class EntraWorkloadVerifier(OIDCWorkloadVerifier):
 
     def _expected_issuers(self, claims: dict) -> frozenset[str]:
         tid = claims.get("tid")
-        if not isinstance(tid, str) or not _TENANT_ID.match(tid):
+        if not isinstance(tid, str) or not _GUID.fullmatch(tid):
             logger.warning("Entra token has no usable tid (%r)", tid)
             return frozenset()
         return frozenset({V1_ISSUER.format(tenant_id=tid), V2_ISSUER.format(tenant_id=tid)})
@@ -116,8 +118,10 @@ class EntraWorkloadVerifier(OIDCWorkloadVerifier):
             self._check_app_only(claims)
 
         object_id = claims.get("oid")
-        if not object_id:
-            logger.warning("Entra token carries no oid; cannot identify the workload")
+        if not isinstance(object_id, str) or not _GUID.fullmatch(object_id):
+            # `principal_id` is what callers key their registrations on, so it
+            # must be exactly the GUID Entra assigns -- not a number or a list.
+            logger.warning("Entra token has no usable oid (%r)", object_id)
             raise TokenVerificationError("Token carries no object id")
 
         return WorkloadPrincipal(

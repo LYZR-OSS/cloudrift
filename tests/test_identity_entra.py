@@ -16,8 +16,10 @@ regressed:
     authenticating through a path built for workloads.
 """
 
+import asyncio
 import time
 
+import httpx
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -30,7 +32,8 @@ from cloudrift.core.exceptions import (
     TokenVerificationError,
 )
 from cloudrift.identity import get_workload_verifier
-from cloudrift.identity.entra import EntraWorkloadVerifier
+from cloudrift.identity.base import JWKS_MIN_REFETCH_INTERVAL_SEC
+from cloudrift.identity.entra import DEFAULT_JWKS_URL, EntraWorkloadVerifier
 
 TENANT = "11111111-1111-1111-1111-111111111111"
 OTHER_TENANT = "22222222-2222-2222-2222-222222222222"
@@ -58,7 +61,7 @@ PRIVATE, PUBLIC = _keypair("entra-key-1")
 OTHER_PRIVATE, _ = _keypair("entra-key-1")
 
 
-def _token(private_pem=PRIVATE, **overrides):
+def _token(private_pem=PRIVATE, kid="entra-key-1", **overrides):
     """An app-only managed-identity token, v1.0 shaped (the IMDS default)."""
     claims = {
         "iss": V1_ISS,
@@ -72,7 +75,7 @@ def _token(private_pem=PRIVATE, **overrides):
     }
     claims.update(overrides)
     claims = {k: v for k, v in claims.items() if v is not None}
-    return jwt.encode(claims, private_pem, algorithm="RS256", headers={"kid": "entra-key-1"})
+    return jwt.encode(claims, private_pem, algorithm="RS256", headers={"kid": kid})
 
 
 def _verifier(**kwargs):
@@ -86,6 +89,30 @@ def _verifier(**kwargs):
 @pytest.fixture
 def verifier():
     return _verifier()
+
+
+def _serve_jwks(monkeypatch, handler):
+    """Route the verifier's JWKS fetch to ``handler``; return the URLs requested.
+
+    Patches ``httpx.AsyncClient`` so ``_fetch`` runs for real -- status handling,
+    JSON parsing and key filtering included -- against an in-process transport.
+    """
+    requested = []
+    real_client = httpx.AsyncClient
+
+    def record(request):
+        requested.append(str(request.url))
+        return handler(request)
+
+    def client(**kwargs):
+        return real_client(transport=httpx.MockTransport(record), **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", client)
+    return requested
+
+
+def _jwks(*keys):
+    return lambda request: httpx.Response(200, json={"keys": list(keys)})
 
 
 # ---------------------------------------------------------------------------
@@ -105,6 +132,36 @@ def test_unknown_provider_raises():
 
 # ---------------------------------------------------------------------------
 # Happy path
+# ---------------------------------------------------------------------------
+
+async def test_managed_identity_token_yields_its_principal(verifier):
+    principal = await verifier.verify(_token())
+
+    assert principal.provider == "entra"
+    assert principal.principal_id == OID
+    assert principal.tenant_id == TENANT
+    assert principal.client_id == APPID
+    assert principal.issuer == V1_ISS
+
+
+async def test_v2_token_is_accepted_and_reads_azp(verifier):
+    principal = await verifier.verify(
+        _token(iss=V2_ISS, appid=None, azp=APPID, idtyp="app")
+    )
+    assert principal.principal_id == OID
+    assert principal.client_id == APPID
+
+
+async def test_audience_may_be_a_list(verifier):
+    principal = await verifier.verify(_token(aud=["something-else", AUDIENCE]))
+    assert principal.principal_id == OID
+
+
+async def test_claims_are_available_for_the_caller(verifier):
+    principal = await verifier.verify(_token())
+    assert principal.claims["tid"] == TENANT
+
+
 # ---------------------------------------------------------------------------
 # Tenants
 # ---------------------------------------------------------------------------
@@ -164,6 +221,14 @@ async def test_malformed_tid_is_rejected(verifier):
         await verifier.verify(token)
 
 
+async def test_tid_with_trailing_newline_is_rejected(verifier):
+    """`$` would accept this; the tid becomes a registration key, so it must not."""
+    tid = TENANT + "\n"
+    token = _token(tid=tid, iss=f"https://sts.windows.net/{tid}/")
+    with pytest.raises(TokenVerificationError, match="unexpected issuer"):
+        await verifier.verify(token)
+
+
 async def test_missing_issuer_is_rejected(verifier):
     token = _token(iss=None)
     with pytest.raises(TokenVerificationError):
@@ -187,6 +252,14 @@ async def test_graph_token_is_rejected(verifier):
         await verifier.verify(token)
 
 
+@pytest.mark.parametrize("aud", [123, [["x"]], {"aud": AUDIENCE}, [AUDIENCE, 5]])
+async def test_malformed_audience_is_a_verification_error(verifier, aud):
+    """A signed token with a non-string audience is a bad token, not a crash."""
+    token = _token(aud=aud)
+    with pytest.raises(TokenVerificationError, match="not issued for this audience"):
+        await verifier.verify(token)
+
+
 # ---------------------------------------------------------------------------
 # App-only
 # ---------------------------------------------------------------------------
@@ -205,6 +278,14 @@ async def test_user_identity_type_is_rejected(verifier):
 
 async def test_token_without_oid_is_rejected(verifier):
     token = _token(oid=None)
+    with pytest.raises(TokenVerificationError, match="no object id"):
+        await verifier.verify(token)
+
+
+@pytest.mark.parametrize("oid", [123, ["a"], "not-a-guid", "", OID + "\n"])
+async def test_malformed_oid_is_rejected(verifier, oid):
+    """`principal_id` is the registration key; only a GUID string may become it."""
+    token = _token(oid=oid)
     with pytest.raises(TokenVerificationError, match="no object id"):
         await verifier.verify(token)
 
@@ -278,6 +359,113 @@ def test_jwks_is_the_tenant_independent_key_set():
 def test_issuers_are_derived_from_the_token_tid():
     v = EntraWorkloadVerifier([AUDIENCE])
     assert set(v._expected_issuers({"tid": TENANT})) == {V1_ISS, V2_ISS}
+
+
+# ---------------------------------------------------------------------------
+# JWKS fetch (runs the real HTTP path against an in-process transport)
+# ---------------------------------------------------------------------------
+
+async def test_cold_cache_fetches_the_common_jwks_and_verifies(monkeypatch):
+    requested = _serve_jwks(monkeypatch, _jwks(PUBLIC))
+    v = EntraWorkloadVerifier([AUDIENCE])
+
+    principal = await v.verify(_token())
+
+    assert principal.principal_id == OID
+    assert requested == [DEFAULT_JWKS_URL]
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(503),
+        httpx.Response(200, text="<html>sign in to the wifi</html>"),
+        httpx.Response(200, json=[1, 2]),
+        httpx.Response(200, json={"keys": "not-a-list"}),
+        httpx.Response(200, json={"keys": []}),
+        httpx.Response(200, json={"keys": [{**PUBLIC, "use": "enc"}]}),
+        httpx.Response(200, json={"keys": [{k: v for k, v in PUBLIC.items() if k != "kid"}]}),
+    ],
+    ids=["non-2xx", "non-json", "non-object", "keys-not-list", "no-keys", "enc-only", "no-kid"],
+)
+async def test_unusable_jwks_on_a_cold_cache_is_an_outage(monkeypatch, response):
+    _serve_jwks(monkeypatch, lambda request: response)
+    v = EntraWorkloadVerifier([AUDIENCE])
+
+    token = _token()
+    with pytest.raises(IdentityProviderUnavailableError):
+        await v.verify(token)
+
+
+async def test_encryption_keys_are_skipped_beside_signing_keys(monkeypatch):
+    enc = {**PUBLIC, "kid": "enc-key", "use": "enc"}
+    _serve_jwks(monkeypatch, _jwks(enc, PUBLIC))
+    v = EntraWorkloadVerifier([AUDIENCE])
+
+    await v.verify(_token())
+
+    assert set(v._keys) == {"entra-key-1"}
+
+
+async def test_key_rotation_refetches_and_verifies(monkeypatch):
+    """A token signed by a newly published key heals without a restart."""
+    _, retired = _keypair("retired-key")
+    requested = _serve_jwks(monkeypatch, _jwks(PUBLIC))
+    v = _verifier()
+    v._keys = {"retired-key": retired}  # warm, but only the old key
+
+    principal = await v.verify(_token())
+
+    assert principal.principal_id == OID
+    assert len(requested) == 1
+    assert "entra-key-1" in v._keys
+
+
+async def test_expired_cache_is_refreshed(monkeypatch):
+    requested = _serve_jwks(monkeypatch, _jwks(PUBLIC))
+    v = _verifier()
+    v._fetched_at = 0.0  # older than the TTL
+
+    await v.verify(_token())
+
+    assert len(requested) == 1
+    assert v._fetched_at > 0.0
+
+
+async def test_unknown_kid_on_a_cold_cache_is_a_bad_token(monkeypatch):
+    requested = _serve_jwks(monkeypatch, _jwks(PUBLIC))
+    v = EntraWorkloadVerifier([AUDIENCE])
+
+    token = _token(kid="not-published")
+    with pytest.raises(TokenVerificationError, match="unknown key"):
+        await v.verify(token)
+    assert len(requested) == 1
+
+
+async def test_cold_cache_outage_does_not_become_a_fetch_storm(monkeypatch):
+    """Callers queued behind a failed cold fetch fail fast instead of refetching."""
+    requested = _serve_jwks(monkeypatch, lambda request: httpx.Response(503))
+    v = EntraWorkloadVerifier([AUDIENCE])
+
+    tokens = [_token() for _ in range(10)]
+    results = await asyncio.gather(*(v.verify(t) for t in tokens), return_exceptions=True)
+
+    assert all(isinstance(r, IdentityProviderUnavailableError) for r in results)
+    assert len(requested) == 1
+
+
+async def test_cold_cache_retries_once_the_interval_has_passed(monkeypatch):
+    responses = [httpx.Response(503), httpx.Response(200, json={"keys": [PUBLIC]})]
+    _serve_jwks(monkeypatch, lambda request: responses.pop(0))
+    v = EntraWorkloadVerifier([AUDIENCE])
+
+    token = _token()
+    with pytest.raises(IdentityProviderUnavailableError):
+        await v.verify(token)
+
+    v._last_attempt -= JWKS_MIN_REFETCH_INTERVAL_SEC  # the interval elapses
+    principal = await v.verify(token)
+    assert principal.principal_id == OID
 
 
 # ---------------------------------------------------------------------------

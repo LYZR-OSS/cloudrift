@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "lyzr-cloudrift"
 version = "0.6.0"
-description = "Cloud-agnostic abstraction for storage, messaging, document databases, cache, secrets, SQL, crypto (KMS), pub/sub, email, and code sandboxes across AWS, Azure, and GCP"
+description = "Cloud-agnostic abstraction for storage, messaging, document databases, cache, secrets, SQL, crypto (KMS), pub/sub, email, code sandboxes, and workload identity across AWS, Azure, and GCP"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { file = "LICENSE" }
@@ -82,7 +82,7 @@ email = [
 # Workload identity token verification (OIDC JWT + JWKS fetch). No cloud SDK:
 # the workload gets its own token from its platform, and this only verifies it.
 identity = [
-    "pyjwt[crypto]>=2.10.0",
+    "pyjwt[crypto]>=2.15.0",
     "httpx>=0.25.0",
 ]
 sandbox-aws = [
@@ -146,7 +146,8 @@ all = [
     "azure-communication-email>=1.0.0",
     "redis[hiredis]>=5.0.0",
     "aiosmtplib>=3.0",
-    "pyjwt[crypto]>=2.10.0",
+    "pyjwt[crypto]>=2.15.0",
+    "httpx>=0.25.0",
     "psycopg[binary]>=3.1",
     "mysql-connector-python>=8.2",
     "aioodbc>=0.4",
@@ -169,7 +170,7 @@ dev = [
     "google-cloud-kms>=2.21.0",
     "fakeredis>=2.20.0",
     "httpx>=0.25.0",
-    "pyjwt[crypto]>=2.10.0",
+    "pyjwt[crypto]>=2.15.0",
     "ruff>=0.4.0",
     "aiosmtplib>=3.0",
     "azure-communication-email>=1.0.0",
