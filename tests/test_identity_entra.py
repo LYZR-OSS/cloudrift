@@ -4,15 +4,16 @@ No network and no Azure credentials: a local RSA keypair stands in for Entra's
 signing key and is injected into the verifier's cache, the same shape as the
 other provider tests that mock their SDK client.
 
-The three properties worth protecting, in order of blast radius if one
-regressed:
+The properties worth protecting, in order of blast radius if one regressed:
 
-  * a token's **issuer must match its own tid** -- Entra's signing keys are
-    shared across tenants, so the signature alone proves nothing about which
-    directory issued it, and the tenant reported must be the one that did;
-  * a token for a **different audience** must not verify, or any application in
-    the tenant could replay a token it already holds;
-  * a **user-delegated** token must not verify, or a human ends up
+  * a token's **issuer must match its own tid and ver** -- Entra's signing keys
+    are shared across tenants, so the signature alone proves nothing about
+    which directory issued it, and the tenant reported must be the one that
+    did;
+  * a token for a **different audience** must not validate, or any application
+    in the tenant could replay a token it already holds -- and ``validate``
+    must refuse to run without audiences or roles;
+  * a **user-delegated** token must not decode, or a human ends up
     authenticating through a path built for workloads.
 """
 
@@ -29,15 +30,18 @@ from jwt.algorithms import ECAlgorithm, RSAAlgorithm
 from cloudrift.core.exceptions import (
     IdentityNotConfiguredError,
     IdentityProviderUnavailableError,
+    MissingRoleError,
     TokenVerificationError,
 )
-from cloudrift.identity import get_workload_verifier
+from cloudrift.identity import DecodedWorkloadToken, WorkloadPrincipal, get_workload_verifier
 from cloudrift.identity.base import JWKS_CACHE_TTL_SEC, JWKS_MIN_REFETCH_INTERVAL_SEC
 from cloudrift.identity.entra import DEFAULT_JWKS_URL, EntraWorkloadVerifier
 
 TENANT = "11111111-1111-1111-1111-111111111111"
 OTHER_TENANT = "22222222-2222-2222-2222-222222222222"
 AUDIENCE = "api://my-service"
+CLIENT_ID = "55555555-5555-5555-5555-555555555555"
+ROLE = "Agents.Invoke"
 OID = "33333333-3333-3333-3333-333333333333"
 APPID = "44444444-4444-4444-4444-444444444444"
 
@@ -65,10 +69,12 @@ def _token(private_pem=PRIVATE, kid="entra-key-1", **overrides):
     """An app-only managed-identity token, v1.0 shaped (the IMDS default)."""
     claims = {
         "iss": V1_ISS,
+        "ver": "1.0",
         "tid": TENANT,
         "aud": AUDIENCE,
         "oid": OID,
         "appid": APPID,
+        "roles": [ROLE],
         "sub": OID,
         "exp": int(time.time()) + 300,
         "iat": int(time.time()),
@@ -78,8 +84,18 @@ def _token(private_pem=PRIVATE, kid="entra-key-1", **overrides):
     return jwt.encode(claims, private_pem, algorithm="RS256", headers={"kid": kid})
 
 
+def _v2_token(**overrides):
+    """A v2.0 token: its own issuer, `azp` for the app id, and the client id as `aud`."""
+    overrides = {"iss": V2_ISS, "ver": "2.0", "appid": None, "azp": APPID,
+                 "aud": CLIENT_ID, "idtyp": "app", **overrides}
+    return _token(**overrides)
+
+
+def _validate(decoded, audiences=(AUDIENCE, CLIENT_ID), roles=(ROLE,)):
+    return decoded.validate(audiences=list(audiences), required_roles=list(roles))
+
+
 def _verifier(**kwargs):
-    kwargs.setdefault("accepted_audiences", [AUDIENCE])
     v = get_workload_verifier("entra", **kwargs)
     v._keys = {"entra-key-1": PUBLIC}
     v._fetched_at = time.monotonic()
@@ -129,46 +145,85 @@ def _jwks(*keys):
 # ---------------------------------------------------------------------------
 
 def test_factory_returns_an_entra_verifier():
-    v = get_workload_verifier("entra", accepted_audiences=[AUDIENCE])
+    v = get_workload_verifier("entra")
     assert isinstance(v, EntraWorkloadVerifier)
     assert v.provider == "entra"
 
 
 def test_unknown_provider_raises():
     with pytest.raises(ValueError, match="Unsupported workload identity provider"):
-        get_workload_verifier("not-a-cloud", accepted_audiences=[AUDIENCE])
+        get_workload_verifier("not-a-cloud")
 
 
 # ---------------------------------------------------------------------------
 # Happy path
 # ---------------------------------------------------------------------------
 
-async def test_managed_identity_token_yields_its_principal(verifier):
-    principal = await verifier.verify(_token())
+async def test_v1_token_decodes_to_normalized_fields(verifier):
+    decoded = await verifier.decode(_token())
 
-    assert principal.provider == "entra"
-    assert principal.principal_id == OID
-    assert principal.tenant_id == TENANT
-    assert principal.client_id == APPID
-    assert principal.issuer == V1_ISS
+    assert isinstance(decoded, DecodedWorkloadToken)
+    assert not isinstance(decoded, WorkloadPrincipal)
+    assert decoded.provider == "entra"
+    assert decoded.version == "1.0"
+    assert decoded.principal_id == OID
+    assert decoded.tenant_id == TENANT
+    assert decoded.client_id == APPID
+    assert decoded.issuer == V1_ISS
+    assert decoded.audiences == {AUDIENCE}
+    assert decoded.roles == {ROLE}
 
 
-async def test_v2_token_is_accepted_and_reads_azp(verifier):
-    principal = await verifier.verify(
-        _token(iss=V2_ISS, appid=None, azp=APPID, idtyp="app")
-    )
-    assert principal.principal_id == OID
-    assert principal.client_id == APPID
+async def test_v2_token_decodes_to_the_same_fields_and_reads_azp(verifier):
+    decoded = await verifier.decode(_v2_token())
+
+    assert decoded.version == "2.0"
+    assert decoded.principal_id == OID
+    assert decoded.tenant_id == TENANT
+    assert decoded.client_id == APPID
+    assert decoded.issuer == V2_ISS
+    assert decoded.audiences == {CLIENT_ID}
 
 
 async def test_audience_may_be_a_list(verifier):
-    principal = await verifier.verify(_token(aud=["something-else", AUDIENCE]))
-    assert principal.principal_id == OID
+    decoded = await verifier.decode(_token(aud=["something-else", AUDIENCE]))
+    assert decoded.audiences == {"something-else", AUDIENCE}
 
 
 async def test_claims_are_available_for_the_caller(verifier):
-    principal = await verifier.verify(_token())
-    assert principal.claims["tid"] == TENANT
+    decoded = await verifier.decode(_token())
+    assert decoded.claims["tid"] == TENANT
+
+
+# ---------------------------------------------------------------------------
+# Version and issuer
+# ---------------------------------------------------------------------------
+
+async def test_v2_ver_with_the_v1_issuer_is_rejected(verifier):
+    """A version's issuer is never accepted for the other version."""
+    token = _token(ver="2.0")
+    with pytest.raises(TokenVerificationError, match="unexpected issuer"):
+        await verifier.decode(token)
+
+
+async def test_v1_ver_with_the_v2_issuer_is_rejected(verifier):
+    token = _token(iss=V2_ISS)
+    with pytest.raises(TokenVerificationError, match="unexpected issuer"):
+        await verifier.decode(token)
+
+
+@pytest.mark.parametrize("ver", ["3.0", "1", 2.0, ["2.0"]])
+async def test_unknown_ver_is_rejected(verifier, ver):
+    token = _token(ver=ver)
+    with pytest.raises(TokenVerificationError, match="unexpected issuer"):
+        await verifier.decode(token)
+
+
+@pytest.mark.parametrize("claim", ["ver", "iat", "aud", "oid", "tid", "exp", "iss"])
+async def test_required_claims_must_be_present(verifier, claim):
+    token = _token(**{claim: None})
+    with pytest.raises(TokenVerificationError):
+        await verifier.decode(token)
 
 
 # ---------------------------------------------------------------------------
@@ -177,21 +232,17 @@ async def test_claims_are_available_for_the_caller(verifier):
 
 async def test_any_tenant_verifies_and_is_reported(verifier):
     """No tenant is configured: trust is the caller's registration lookup."""
-    principal = await verifier.verify(
+    decoded = await verifier.decode(
         _token(tid=OTHER_TENANT, iss=f"https://sts.windows.net/{OTHER_TENANT}/")
     )
-    assert principal.tenant_id == OTHER_TENANT
+    assert decoded.tenant_id == OTHER_TENANT
 
 
 async def test_v2_issuer_of_another_tenant_verifies(verifier):
-    principal = await verifier.verify(
-        _token(
-            tid=OTHER_TENANT,
-            iss=f"https://login.microsoftonline.com/{OTHER_TENANT}/v2.0",
-            idtyp="app",
-        )
+    decoded = await verifier.decode(
+        _v2_token(tid=OTHER_TENANT, iss=f"https://login.microsoftonline.com/{OTHER_TENANT}/v2.0")
     )
-    assert principal.tenant_id == OTHER_TENANT
+    assert decoded.tenant_id == OTHER_TENANT
 
 
 async def test_issuer_of_another_tenant_than_tid_is_rejected(verifier):
@@ -202,32 +253,26 @@ async def test_issuer_of_another_tenant_than_tid_is_rejected(verifier):
     """
     token = _token(iss=f"https://sts.windows.net/{OTHER_TENANT}/")
     with pytest.raises(TokenVerificationError, match="unexpected issuer"):
-        await verifier.verify(token)
+        await verifier.decode(token)
 
 
 async def test_tid_of_another_tenant_than_issuer_is_rejected(verifier):
     token = _token(tid=OTHER_TENANT)
     with pytest.raises(TokenVerificationError, match="unexpected issuer"):
-        await verifier.verify(token)
+        await verifier.decode(token)
 
 
 async def test_non_entra_issuer_is_rejected(verifier):
     token = _token(iss="https://accounts.google.com")
     with pytest.raises(TokenVerificationError, match="unexpected issuer"):
-        await verifier.verify(token)
-
-
-async def test_missing_tid_is_rejected(verifier):
-    token = _token(tid=None)
-    with pytest.raises(TokenVerificationError, match="unexpected issuer"):
-        await verifier.verify(token)
+        await verifier.decode(token)
 
 
 async def test_malformed_tid_is_rejected(verifier):
     tid = "common"
     token = _token(tid=tid, iss=f"https://sts.windows.net/{tid}/")
     with pytest.raises(TokenVerificationError, match="unexpected issuer"):
-        await verifier.verify(token)
+        await verifier.decode(token)
 
 
 async def test_tid_with_trailing_newline_is_rejected(verifier):
@@ -235,38 +280,110 @@ async def test_tid_with_trailing_newline_is_rejected(verifier):
     tid = TENANT + "\n"
     token = _token(tid=tid, iss=f"https://sts.windows.net/{tid}/")
     with pytest.raises(TokenVerificationError, match="unexpected issuer"):
-        await verifier.verify(token)
-
-
-async def test_missing_issuer_is_rejected(verifier):
-    token = _token(iss=None)
-    with pytest.raises(TokenVerificationError):
-        await verifier.verify(token)
+        await verifier.decode(token)
 
 
 # ---------------------------------------------------------------------------
-# Audience
+# validate: audience and roles
 # ---------------------------------------------------------------------------
+
+async def test_v1_token_requested_by_uri_validates(verifier):
+    principal = _validate(await verifier.decode(_token(aud=AUDIENCE)))
+    assert isinstance(principal, WorkloadPrincipal)
+    assert principal.principal_id == OID
+    assert principal.version == "1.0"
+
+
+async def test_v1_token_requested_by_client_id_validates(verifier):
+    principal = _validate(await verifier.decode(_token(aud=CLIENT_ID)))
+    assert principal.principal_id == OID
+
+
+async def test_v2_token_validates_against_the_client_id(verifier):
+    principal = _validate(await verifier.decode(_v2_token()))
+    assert principal.version == "2.0"
+    assert principal.client_id == APPID
+
+
+async def test_validated_principal_keeps_every_decoded_field(verifier):
+    decoded = await verifier.decode(_token())
+    principal = _validate(decoded)
+    for name in ("provider", "issuer", "principal_id", "tenant_id", "client_id",
+                 "version", "audiences", "roles", "claims"):
+        assert getattr(principal, name) == getattr(decoded, name)
+
 
 async def test_token_for_another_resource_is_rejected(verifier):
-    token = _token(aud="api://some-other-service")
+    decoded = await verifier.decode(_token(aud="api://some-other-service"))
     with pytest.raises(TokenVerificationError, match="not issued for this audience"):
-        await verifier.verify(token)
+        _validate(decoded)
 
 
 async def test_graph_token_is_rejected(verifier):
     # The realistic mistake: a workload sends a token it already had.
-    token = _token(aud="https://graph.microsoft.com")
-    with pytest.raises(TokenVerificationError):
-        await verifier.verify(token)
+    decoded = await verifier.decode(_token(aud="https://graph.microsoft.com"))
+    with pytest.raises(TokenVerificationError, match="not issued for this audience"):
+        _validate(decoded)
 
 
 @pytest.mark.parametrize("aud", [123, [["x"]], {"aud": AUDIENCE}, [AUDIENCE, 5]])
-async def test_malformed_audience_is_a_verification_error(verifier, aud):
+async def test_malformed_audience_fails_validation(verifier, aud):
     """A signed token with a non-string audience is a bad token, not a crash."""
-    token = _token(aud=aud)
+    decoded = await verifier.decode(_token(aud=aud))
+    assert decoded.audiences == frozenset()
     with pytest.raises(TokenVerificationError, match="not issued for this audience"):
-        await verifier.verify(token)
+        _validate(decoded)
+
+
+async def test_missing_role_is_its_own_error(verifier):
+    decoded = await verifier.decode(_token(roles=["Something.Else"]))
+    with pytest.raises(MissingRoleError):
+        _validate(decoded)
+
+
+@pytest.mark.parametrize("roles", [None, "Agents.Invoke", [ROLE, 5], {"r": ROLE}])
+async def test_absent_or_malformed_roles_fail_validation(verifier, roles):
+    decoded = await verifier.decode(_token(roles=roles))
+    assert decoded.roles == frozenset()
+    with pytest.raises(MissingRoleError):
+        _validate(decoded)
+
+
+async def test_every_required_role_must_be_present(verifier):
+    decoded = await verifier.decode(_token(roles=[ROLE]))
+    with pytest.raises(MissingRoleError):
+        _validate(decoded, roles=(ROLE, "Agents.Admin"))
+
+
+@pytest.mark.parametrize("audiences", [[], [""], ["  "]])
+async def test_validate_refuses_to_run_without_audiences(verifier, audiences):
+    decoded = await verifier.decode(_token())
+    with pytest.raises(IdentityNotConfiguredError):
+        _validate(decoded, audiences=audiences)
+
+
+@pytest.mark.parametrize("roles", [[], [""], ["  "]])
+async def test_validate_refuses_to_run_without_roles(verifier, roles):
+    decoded = await verifier.decode(_token())
+    with pytest.raises(IdentityNotConfiguredError):
+        _validate(decoded, roles=roles)
+
+
+async def test_validate_arguments_are_required_and_keyword_only(verifier):
+    decoded = await verifier.decode(_token())
+    with pytest.raises(TypeError):
+        decoded.validate(audiences=[AUDIENCE])
+    with pytest.raises(TypeError):
+        decoded.validate(required_roles=[ROLE])
+    with pytest.raises(TypeError):
+        decoded.validate([AUDIENCE], [ROLE])
+
+
+async def test_a_bare_string_is_not_taken_as_a_list(verifier):
+    """Iterating "api://x" would accept any single-character audience."""
+    decoded = await verifier.decode(_token())
+    with pytest.raises(TypeError):
+        decoded.validate(audiences=AUDIENCE, required_roles=[ROLE])
 
 
 # ---------------------------------------------------------------------------
@@ -276,19 +393,13 @@ async def test_malformed_audience_is_a_verification_error(verifier, aud):
 async def test_delegated_token_is_rejected(verifier):
     token = _token(scp="user_impersonation")
     with pytest.raises(TokenVerificationError, match="user-delegated"):
-        await verifier.verify(token)
+        await verifier.decode(token)
 
 
 async def test_user_identity_type_is_rejected(verifier):
     token = _token(idtyp="user")
     with pytest.raises(TokenVerificationError, match="not an application token"):
-        await verifier.verify(token)
-
-
-async def test_token_without_oid_is_rejected(verifier):
-    token = _token(oid=None)
-    with pytest.raises(TokenVerificationError, match="no object id"):
-        await verifier.verify(token)
+        await verifier.decode(token)
 
 
 @pytest.mark.parametrize("oid", [123, ["a"], "not-a-guid", "", OID + "\n"])
@@ -296,13 +407,13 @@ async def test_malformed_oid_is_rejected(verifier, oid):
     """`principal_id` is the registration key; only a GUID string may become it."""
     token = _token(oid=oid)
     with pytest.raises(TokenVerificationError, match="no object id"):
-        await verifier.verify(token)
+        await verifier.decode(token)
 
 
 async def test_app_only_can_be_relaxed_explicitly():
     v = _verifier(require_app_only=False)
-    principal = await v.verify(_token(scp="user_impersonation"))
-    assert principal.principal_id == OID
+    decoded = await v.decode(_token(scp="user_impersonation"))
+    assert decoded.principal_id == OID
 
 
 # ---------------------------------------------------------------------------
@@ -312,18 +423,18 @@ async def test_app_only_can_be_relaxed_explicitly():
 async def test_forged_signature_is_rejected(verifier):
     token = _token(private_pem=OTHER_PRIVATE)
     with pytest.raises(TokenVerificationError, match="invalid or expired"):
-        await verifier.verify(token)
+        await verifier.decode(token)
 
 
 async def test_expired_token_is_rejected(verifier):
     token = _token(exp=int(time.time()) - 3600)
     with pytest.raises(TokenVerificationError):
-        await verifier.verify(token)
+        await verifier.decode(token)
 
 
 async def test_malformed_token_is_rejected(verifier):
     with pytest.raises(TokenVerificationError, match="well-formed"):
-        await verifier.verify("not-a-jwt")
+        await verifier.decode("not-a-jwt")
 
 
 def _ec_keypair(kid):
@@ -342,7 +453,7 @@ async def test_token_alg_must_match_the_keys_algorithm(verifier):
     claims = jwt.decode(_token(), options={"verify_signature": False})
     token = jwt.encode(claims, ec_private, algorithm="ES256", headers={"kid": "entra-key-1"})
     with pytest.raises(TokenVerificationError, match="invalid or expired"):
-        await verifier.verify(token)
+        await verifier.decode(token)
 
 
 async def test_rsa_token_pointing_at_an_ec_key_is_rejected(verifier):
@@ -350,7 +461,7 @@ async def test_rsa_token_pointing_at_an_ec_key_is_rejected(verifier):
     verifier._keys["ec-key"] = ec_public
     token = _token(kid="ec-key")
     with pytest.raises(TokenVerificationError, match="invalid or expired"):
-        await verifier.verify(token)
+        await verifier.decode(token)
 
 
 async def test_other_rsa_algorithm_on_an_rs256_key_is_rejected(verifier):
@@ -358,7 +469,7 @@ async def test_other_rsa_algorithm_on_an_rs256_key_is_rejected(verifier):
     claims = jwt.decode(_token(), options={"verify_signature": False})
     token = jwt.encode(claims, PRIVATE, algorithm="PS256", headers={"kid": "entra-key-1"})
     with pytest.raises(TokenVerificationError, match="invalid or expired"):
-        await verifier.verify(token)
+        await verifier.decode(token)
 
 
 async def test_unknown_kid_is_rejected_without_a_refetch_storm(verifier, monkeypatch):
@@ -371,38 +482,27 @@ async def test_unknown_kid_is_rejected_without_a_refetch_storm(verifier, monkeyp
     monkeypatch.setattr(EntraWorkloadVerifier, "_fetch", _never)
 
     forged = jwt.encode(
-        {"iss": V1_ISS, "tid": TENANT, "aud": AUDIENCE, "oid": OID,
-         "exp": int(time.time()) + 300},
+        {"iss": V1_ISS, "ver": "1.0", "tid": TENANT, "aud": AUDIENCE, "oid": OID,
+         "exp": int(time.time()) + 300, "iat": int(time.time())},
         PRIVATE, algorithm="RS256", headers={"kid": "unknown-kid"},
     )
     with pytest.raises(TokenVerificationError, match="unknown key"):
-        await verifier.verify(forged)
+        await verifier.decode(forged)
 
 
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
 
-async def test_unconfigured_verifier_raises_its_own_error():
-    v = EntraWorkloadVerifier(accepted_audiences=[])
-    token = _token()
-    with pytest.raises(IdentityNotConfiguredError):
-        await v.verify(token)
-
-
-def test_audiences_are_required_to_be_configured():
-    assert not EntraWorkloadVerifier([]).configured
-    assert EntraWorkloadVerifier([AUDIENCE]).configured
-
-
 def test_jwks_is_the_tenant_independent_key_set():
-    v = EntraWorkloadVerifier([AUDIENCE])
+    v = EntraWorkloadVerifier()
     assert v.jwks_url == "https://login.microsoftonline.com/common/discovery/v2.0/keys"
 
 
-def test_issuers_are_derived_from_the_token_tid():
-    v = EntraWorkloadVerifier([AUDIENCE])
-    assert set(v._expected_issuers({"tid": TENANT})) == {V1_ISS, V2_ISS}
+def test_issuer_is_derived_from_the_token_tid_and_ver():
+    v = EntraWorkloadVerifier()
+    assert v._expected_issuers({"tid": TENANT, "ver": "1.0"}) == {V1_ISS}
+    assert v._expected_issuers({"tid": TENANT, "ver": "2.0"}) == {V2_ISS}
 
 
 # ---------------------------------------------------------------------------
@@ -411,9 +511,9 @@ def test_issuers_are_derived_from_the_token_tid():
 
 async def test_cold_cache_fetches_the_common_jwks_and_verifies(monkeypatch):
     requested = _serve_jwks(monkeypatch, _jwks(PUBLIC))
-    v = EntraWorkloadVerifier([AUDIENCE])
+    v = EntraWorkloadVerifier()
 
-    principal = await v.verify(_token())
+    principal = await v.decode(_token())
 
     assert principal.principal_id == OID
     assert requested == [DEFAULT_JWKS_URL]
@@ -438,19 +538,19 @@ async def test_cold_cache_fetches_the_common_jwks_and_verifies(monkeypatch):
 )
 async def test_unusable_jwks_on_a_cold_cache_is_an_outage(monkeypatch, response):
     _serve_jwks(monkeypatch, lambda request: response)
-    v = EntraWorkloadVerifier([AUDIENCE])
+    v = EntraWorkloadVerifier()
 
     token = _token()
     with pytest.raises(IdentityProviderUnavailableError):
-        await v.verify(token)
+        await v.decode(token)
 
 
 async def test_encryption_keys_are_skipped_beside_signing_keys(monkeypatch):
     enc = {**PUBLIC, "kid": "enc-key", "use": "enc"}
     _serve_jwks(monkeypatch, _jwks(enc, PUBLIC))
-    v = EntraWorkloadVerifier([AUDIENCE])
+    v = EntraWorkloadVerifier()
 
-    await v.verify(_token())
+    await v.decode(_token())
 
     assert set(v._keys) == {"entra-key-1"}
 
@@ -459,9 +559,9 @@ async def test_encryption_keys_are_skipped_beside_signing_keys(monkeypatch):
 async def test_non_string_kid_is_skipped_beside_valid_keys(monkeypatch, bad_kid):
     """One malformed entry must not crash the fetch or discard the good keys."""
     requested = _serve_jwks(monkeypatch, _jwks({**PUBLIC, "kid": bad_kid}, PUBLIC))
-    v = EntraWorkloadVerifier([AUDIENCE])
+    v = EntraWorkloadVerifier()
 
-    principal = await v.verify(_token())
+    principal = await v.decode(_token())
 
     assert principal.principal_id == OID
     assert set(v._keys) == {"entra-key-1"}
@@ -482,11 +582,11 @@ async def test_non_string_kid_is_skipped_beside_valid_keys(monkeypatch, bad_kid)
 async def test_malformed_key_data_is_a_verification_error(monkeypatch, jwk):
     """PyJWK raises InvalidKeyError here, which must not escape as a pyjwt error."""
     _serve_jwks(monkeypatch, _jwks(jwk))
-    v = EntraWorkloadVerifier([AUDIENCE])
+    v = EntraWorkloadVerifier()
 
     token = _token()
     with pytest.raises(TokenVerificationError, match="unusable key"):
-        await v.verify(token)
+        await v.decode(token)
 
 
 async def test_key_rotation_refetches_and_verifies(monkeypatch):
@@ -496,7 +596,7 @@ async def test_key_rotation_refetches_and_verifies(monkeypatch):
     v = _verifier()
     v._keys = {"retired-key": retired}  # warm, but only the old key
 
-    principal = await v.verify(_token())
+    principal = await v.decode(_token())
 
     assert principal.principal_id == OID
     assert len(requested) == 1
@@ -508,7 +608,7 @@ async def test_expired_cache_is_refreshed(monkeypatch):
     v = _verifier()
     v._fetched_at = _stale()
 
-    await v.verify(_token())
+    await v.decode(_token())
 
     assert len(requested) == 1
     assert v._fetched_at > 0.0
@@ -516,21 +616,21 @@ async def test_expired_cache_is_refreshed(monkeypatch):
 
 async def test_unknown_kid_on_a_cold_cache_is_a_bad_token(monkeypatch):
     requested = _serve_jwks(monkeypatch, _jwks(PUBLIC))
-    v = EntraWorkloadVerifier([AUDIENCE])
+    v = EntraWorkloadVerifier()
 
     token = _token(kid="not-published")
     with pytest.raises(TokenVerificationError, match="unknown key"):
-        await v.verify(token)
+        await v.decode(token)
     assert len(requested) == 1
 
 
 async def test_cold_cache_outage_does_not_become_a_fetch_storm(monkeypatch):
     """Callers queued behind a failed cold fetch fail fast instead of refetching."""
     requested = _serve_jwks(monkeypatch, lambda request: httpx.Response(503))
-    v = EntraWorkloadVerifier([AUDIENCE])
+    v = EntraWorkloadVerifier()
 
     tokens = [_token() for _ in range(10)]
-    results = await asyncio.gather(*(v.verify(t) for t in tokens), return_exceptions=True)
+    results = await asyncio.gather(*(v.decode(t) for t in tokens), return_exceptions=True)
 
     assert all(isinstance(r, IdentityProviderUnavailableError) for r in results)
     assert len(requested) == 1
@@ -546,10 +646,10 @@ async def test_attempt_is_stamped_even_if_the_fetch_raises(monkeypatch):
         raise RuntimeError("unexpected")
 
     monkeypatch.setattr(EntraWorkloadVerifier, "_fetch", _boom)
-    v = EntraWorkloadVerifier([AUDIENCE])
+    v = EntraWorkloadVerifier()
 
     tokens = [_token() for _ in range(10)]
-    results = await asyncio.gather(*(v.verify(t) for t in tokens), return_exceptions=True)
+    results = await asyncio.gather(*(v.decode(t) for t in tokens), return_exceptions=True)
 
     assert attempts == 1
     assert sum(isinstance(r, IdentityProviderUnavailableError) for r in results) == 9
@@ -558,14 +658,14 @@ async def test_attempt_is_stamped_even_if_the_fetch_raises(monkeypatch):
 async def test_cold_cache_retries_once_the_interval_has_passed(monkeypatch):
     responses = [httpx.Response(503), httpx.Response(200, json={"keys": [PUBLIC]})]
     _serve_jwks(monkeypatch, lambda request: responses.pop(0))
-    v = EntraWorkloadVerifier([AUDIENCE])
+    v = EntraWorkloadVerifier()
 
     token = _token()
     with pytest.raises(IdentityProviderUnavailableError):
-        await v.verify(token)
+        await v.decode(token)
 
     v._last_attempt -= JWKS_MIN_REFETCH_INTERVAL_SEC  # the interval elapses
-    principal = await v.verify(token)
+    principal = await v.decode(token)
     assert principal.principal_id == OID
 
 
@@ -578,11 +678,11 @@ async def test_unreachable_jwks_on_a_cold_cache_is_an_outage(monkeypatch):
         return None
 
     monkeypatch.setattr(EntraWorkloadVerifier, "_fetch", _fail)
-    v = EntraWorkloadVerifier([AUDIENCE])
+    v = EntraWorkloadVerifier()
 
     token = _token()
     with pytest.raises(IdentityProviderUnavailableError):
-        await v.verify(token)
+        await v.decode(token)
 
 
 async def test_cached_keys_survive_a_failed_refetch(verifier, monkeypatch):
@@ -597,7 +697,7 @@ async def test_cached_keys_survive_a_failed_refetch(verifier, monkeypatch):
     monkeypatch.setattr(EntraWorkloadVerifier, "_fetch", _fail)
     verifier._fetched_at = _stale()
 
-    principal = await verifier.verify(_token())
+    principal = await verifier.decode(_token())
     assert principal.principal_id == OID
     assert attempts == 1  # the refresh was tried, failed, and the cache served
 

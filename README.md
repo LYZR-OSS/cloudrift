@@ -846,7 +846,8 @@ for cents. Two do not, and skip by default:
 Verifies that a caller is a particular **cloud-managed workload identity**, so
 one service can authenticate another with no shared secret. The workload asks
 its own cloud platform for a token at runtime; this checks the token and
-reports the principal behind it.
+reports the principal behind it in one shape, whatever the provider or token
+version.
 
 Unlike the other categories this holds no cloud SDK client — it is an OIDC JWT
 verifier plus a JWKS cache — and it deliberately stops at *who is calling*.
@@ -857,13 +858,29 @@ credential is application logic and stays in the application.
 from cloudrift.identity import get_workload_verifier
 
 # Construct once at startup — the signing-key cache lives on the instance.
-verifier = get_workload_verifier("entra", accepted_audiences=["api://my-service"])
+verifier = get_workload_verifier("entra")
 
-principal = await verifier.verify(bearer_token)
-principal.principal_id   # the managed identity's object id (oid)
-principal.tenant_id      # the Entra tenant the token was issued by
-principal.client_id      # appid / azp, where the provider distinguishes them
+# 1. Is the token genuine? Signature, expiry, issuer, provider rules.
+decoded = await verifier.decode(bearer_token)
+decoded.principal_id   # the managed identity's object id (oid)
+decoded.tenant_id      # the Entra tenant the token was issued by
+decoded.client_id      # appid (v1.0) / azp (v2.0)
+decoded.version        # "1.0" or "2.0"
+decoded.audiences      # aud, as a set
+decoded.roles          # roles, as a set
+
+# 2. Was it issued for *this* service? Both arguments are required.
+principal = decoded.validate(
+    audiences=["api://my-service", "<my app's client id>"],
+    required_roles=["Agents.Invoke"],
+)
 ```
+
+`decode` alone **authorizes nothing**: a token the workload holds for another
+API (Graph, Key Vault, ...) decodes just as well. Only `validate` returns a
+`WorkloadPrincipal`, so code that acts on a caller should require that type.
+`validate` refuses to run with no audiences or no roles
+(`IdentityNotConfiguredError`), so neither check can be left out by accident.
 
 The verifier is **not pinned to a tenant**. A token's tenant is its own signed
 `tid` claim, and its issuer must be that same tenant's issuer, so the tenant
@@ -873,16 +890,21 @@ principals to trust is yours**: match `(tenant_id, principal_id)` against your
 own registrations, and reject anything unregistered. One verifier then serves
 every tenant you have registered.
 
-`accepted_audiences` is **required**, unlike some OIDC relying parties where it
-is optional. An Entra token with no audience check is just "some token from
-some tenant", issued for any application at all.
+Entra issues **v1.0 and v2.0** tokens; which one a workload gets is set by the
+resource app registration (`requestedAccessTokenVersion`), not the workload.
+Both decode. `ver` selects the issuer (`sts.windows.net/<tid>/` for 1.0,
+`login.microsoftonline.com/<tid>/v2.0` for 2.0), the two are never mixed, and
+an unknown `ver` is refused. A v1.0 `aud` is whatever the caller requested
+(the Application ID URI or the client id); a v2.0 `aud` is always the client
+id — so accept both.
 
-Three errors, kept distinct so a service can answer correctly:
+The errors are kept distinct so a service can answer correctly:
 
 | Exception | Meaning | Typical HTTP |
 |---|---|---|
-| `TokenVerificationError` | bad, expired, or non-conforming token | 401 |
-| `IdentityNotConfiguredError` | the verifier was built without accepted audiences | 503 |
+| `TokenVerificationError` | bad, expired, or non-conforming token, or another audience | 401 |
+| `MissingRoleError` (a `TokenVerificationError`) | a genuine token for this audience without a required role | 403 |
+| `IdentityNotConfiguredError` | `validate` was called with no audiences or no roles | 503 |
 | `IdentityProviderUnavailableError` | the IdP's signing keys are unreachable | 503 |
 
 The last two are separate from the first on purpose: a forged token and an IdP

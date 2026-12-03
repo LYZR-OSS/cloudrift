@@ -110,8 +110,8 @@ class IdentityError(CloudRiftError):
 
 
 class IdentityNotConfiguredError(IdentityError):
-    """Raised when a verifier was constructed without enough configuration to
-    verify safely (e.g. an Entra tenant with no accepted audiences)."""
+    """Raised when a token is validated without the values needed to do it
+    safely (no accepted audiences, or no required roles)."""
 
 
 class TokenVerificationError(IdentityError):
@@ -120,6 +120,12 @@ class TokenVerificationError(IdentityError):
     This is always the caller's problem. Kept distinct from
     IdentityProviderUnavailableError so a service can answer 401 for one and
     503 for the other rather than conflating a forged token with an outage."""
+
+
+class MissingRoleError(TokenVerificationError):
+    """Raised when a genuine token, issued for this audience, lacks a required
+    role. A TokenVerificationError, so callers that don't care can catch that;
+    kept apart so a service can answer 403 rather than 401."""
 
 
 class IdentityProviderUnavailableError(IdentityError):

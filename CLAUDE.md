@@ -115,22 +115,26 @@ load-bearing:
   and pulls in neither `azure-identity` nor `boto3` — the workload gets its own
   token from its platform, and cloudrift only checks it. `close()` still exists
   so the lifecycle matches every other category.
-- **It stops at identification.** `verify()` returns a `WorkloadPrincipal` and
-  nothing else. Authorization, tenant mapping and credential issuance are the
+- **It stops at identification.** `decode()` returns a `DecodedWorkloadToken`
+  (genuine, not yet authorized), and only its `validate(audiences=...,
+  required_roles=...)` returns a `WorkloadPrincipal`. Both arguments are
+  required and non-empty; don't give either a default, or a caller can skip the
+  check that stops tokens minted for other apps. Authorization, tenant mapping and credential issuance are the
   caller's, and must not migrate in here — that is application policy, which is
   exactly what this package has no business knowing.
 
 `OIDCWorkloadVerifier` in `base.py` owns the JWKS fetch/cache/rotate machinery
 and the rate limit on refetching an unknown `kid` (an unknown kid is also what
 a forged token looks like, so it must not become a fetch storm). A provider
-module supplies only `_expected_issuers`, `jwks_url` and `_principal`, where its
-own claim rules live.
+module supplies only `_expected_issuers`, `jwks_url`, `required_claims` and
+`_decoded`, where its own claim rules live and the token is normalized.
 
 `_expected_issuers(claims)` is called **after** signature verification and
 receives the verified claims, so a provider can derive its issuer from the
 token itself. Entra does exactly that: the verifier is **not pinned to a
-tenant**, and a token's `iss` must be the v1.0 (`sts.windows.net/<tid>/`) or
-v2.0 (`login.microsoftonline.com/<tid>/v2.0`) issuer of its **own** `tid`.
+tenant**, and a token's `iss` must be the issuer of its **own** `tid` for its
+own `ver`: v1.0 (`sts.windows.net/<tid>/`) or v2.0
+(`login.microsoftonline.com/<tid>/v2.0`), never one for the other.
 Entra's signing keys are shared across tenants (hence the `common` JWKS), so
 this binding is what guarantees the reported `tenant_id` is the tenant that
 issued the token. Only the public cloud is supported; sovereign clouds (.us /
@@ -143,9 +147,12 @@ a tenant and get signed tokens for it. The caller must match
 configured tenant to "help" — it would make one verifier per tenant and put
 tenant knowledge back into the application's config.
 
-`accepted_audiences` is **mandatory** for Entra (`configured` is False without
-it), unlike audience checks that are optional elsewhere: an unaudienced token
-is just "some token from some tenant" for any application.
+Audiences are **mandatory** in `validate()` (it raises
+`IdentityNotConfiguredError` without them), unlike audience checks that are
+optional elsewhere: an unaudienced token is just "some token from some tenant"
+for any application. They are passed to `validate()` rather than the verifier
+so a caller can hold them per registration (each customer's app registration
+has its own client id) while one verifier serves everyone.
 
 Verifiers are constructed with a plain `__init__`, like the credential-free
 `env`/`file`/`memory` secrets backends: `from_*` names a credential source, and

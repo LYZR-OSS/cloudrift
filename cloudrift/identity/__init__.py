@@ -1,4 +1,5 @@
 from cloudrift.identity.base import (
+    DecodedWorkloadToken,
     OIDCWorkloadVerifier,
     WorkloadIdentityVerifier,
     WorkloadPrincipal,
@@ -10,8 +11,9 @@ def get_workload_verifier(provider: str, **kwargs) -> WorkloadIdentityVerifier:
 
     Verifies that a caller is a particular cloud-managed workload identity, so
     a service can authenticate another service with no shared secret. The
-    workload obtains a token from its own cloud platform at runtime; this
-    checks it and reports the principal.
+    workload obtains a token from its own cloud platform at runtime;
+    ``decode`` checks it is genuine, and ``validate`` on the result checks it
+    was issued for this service.
 
     Args:
         provider: ``"entra"`` (Microsoft Entra -- Azure managed identity and
@@ -23,13 +25,15 @@ def get_workload_verifier(provider: str, **kwargs) -> WorkloadIdentityVerifier:
         A WorkloadIdentityVerifier instance. Construct once at startup and
         reuse: the signing-key cache lives on the instance. The verifier does
         not decide which tenants or principals are trusted -- match the
-        returned principal against your own registrations.
+        decoded token against your own registrations.
 
     Raises:
         ValueError: unknown provider.
 
     Examples:
-        get_workload_verifier("entra", accepted_audiences=["api://my-service"])
+        verifier = get_workload_verifier("entra")
+        decoded = await verifier.decode(token)
+        principal = decoded.validate(audiences=["api://my-service"], required_roles=["Agents.Invoke"])
 
     Note:
         AWS (EKS/IRSA) and GCP (GKE Workload Identity) issue comparable OIDC
@@ -47,6 +51,7 @@ def get_workload_verifier(provider: str, **kwargs) -> WorkloadIdentityVerifier:
 
 __all__ = [
     "get_workload_verifier",
+    "DecodedWorkloadToken",
     "OIDCWorkloadVerifier",
     "WorkloadIdentityVerifier",
     "WorkloadPrincipal",

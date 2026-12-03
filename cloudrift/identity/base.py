@@ -28,6 +28,7 @@ from typing import Any, Iterable, Optional
 from cloudrift.core.exceptions import (
     IdentityNotConfiguredError,
     IdentityProviderUnavailableError,
+    MissingRoleError,
     TokenVerificationError,
 )
 
@@ -50,13 +51,15 @@ ALLOWED_ALGORITHMS = [
 
 
 @dataclass(frozen=True)
-class WorkloadPrincipal:
-    """The identity behind a verified token.
+class _WorkloadTokenFields:
+    """The fields every provider's token is normalized to.
 
     ``principal_id`` is the durable id of the workload -- Entra's ``oid``,
     GCP's ``sub``, the role session for AWS -- and is what an application
     should key its own registration on. ``client_id`` is the application id
     where the provider distinguishes the two, and is None where it does not.
+    ``version`` is the provider's token format (Entra: ``1.0`` / ``2.0``),
+    kept for logging. ``claims`` holds the raw claims, also for logging.
     """
 
     provider: str
@@ -64,7 +67,72 @@ class WorkloadPrincipal:
     principal_id: str
     tenant_id: Optional[str] = None
     client_id: Optional[str] = None
+    version: Optional[str] = None
+    audiences: frozenset[str] = frozenset()
+    roles: frozenset[str] = frozenset()
     claims: dict[str, Any] = field(default_factory=dict, repr=False)
+
+
+@dataclass(frozen=True)
+class WorkloadPrincipal(_WorkloadTokenFields):
+    """A token that was decoded **and** validated for this relying party.
+
+    Only ``DecodedWorkloadToken.validate`` returns one, so code that acts on a
+    caller -- issues a credential, grants access -- should require this type.
+    """
+
+
+@dataclass(frozen=True)
+class DecodedWorkloadToken(_WorkloadTokenFields):
+    """A genuine token from the provider, **not yet authorized for anything**.
+
+    Its signature, expiry and issuer have been checked, and the provider's own
+    rules applied (Entra: app-only). Nothing has checked that it was issued for
+    *this* service: a token the workload holds for another API (Graph, Key
+    Vault, ...) decodes just as well. Call ``validate`` before trusting it.
+    """
+
+    def validate(self, *, audiences: Iterable[str], required_roles: Iterable[str]) -> WorkloadPrincipal:
+        """Check the token was issued for this relying party and holds its roles.
+
+        Both arguments are required and must be non-empty: skipping either
+        check would accept tokens minted for other applications, so leaving one
+        out is a configuration error rather than a pass.
+
+        Args:
+            audiences: the audiences this relying party answers for; the token
+                must carry at least one of them.
+            required_roles: roles the token must carry, all of them.
+
+        Raises:
+            IdentityNotConfiguredError: ``audiences`` or ``required_roles`` is empty.
+            TokenVerificationError: the token was issued for another audience.
+            MissingRoleError: the token lacks a required role.
+        """
+        accepted = normalize_audiences(audiences)
+        required = normalize_audiences(required_roles)
+        if not accepted:
+            raise IdentityNotConfiguredError("validate() needs at least one accepted audience")
+        if not required:
+            raise IdentityNotConfiguredError("validate() needs at least one required role")
+
+        if not self.audiences & accepted:
+            logger.warning(
+                "%s token for principal %s has audience %s, none of the accepted %s",
+                self.provider, self.principal_id, sorted(self.audiences), sorted(accepted),
+            )
+            raise TokenVerificationError("Token was not issued for this audience")
+
+        missing = required - self.roles
+        if missing:
+            logger.warning(
+                "%s token for principal %s lacks role(s) %s",
+                self.provider, self.principal_id, sorted(missing),
+            )
+            raise MissingRoleError("Token lacks a required role")
+
+        fields = {f: getattr(self, f) for f in self.__dataclass_fields__}
+        return WorkloadPrincipal(**fields)
 
 
 class WorkloadIdentityVerifier(ABC):
@@ -75,17 +143,15 @@ class WorkloadIdentityVerifier(ABC):
     def provider(self) -> str:
         """Short provider name, as passed to ``get_workload_verifier``."""
 
-    @property
     @abstractmethod
-    def configured(self) -> bool:
-        """True when enough configuration was supplied to verify safely."""
+    async def decode(self, token: str) -> DecodedWorkloadToken:
+        """Check ``token`` is genuine and return its normalized fields, or raise.
 
-    @abstractmethod
-    async def verify(self, token: str) -> WorkloadPrincipal:
-        """Verify ``token`` and return the principal, or raise.
+        Checks the signature, expiry and issuer and the provider's own rules,
+        but **not** that the token was issued for this service: call
+        ``validate`` on the result before trusting it.
 
         Raises:
-            IdentityNotConfiguredError: the verifier was not configured.
             TokenVerificationError: the token is invalid, expired, or does not
                 satisfy this provider's rules.
             IdentityProviderUnavailableError: the issuer's signing keys could
@@ -112,9 +178,13 @@ class OIDCWorkloadVerifier(WorkloadIdentityVerifier):
     a forged token looks like, and it must not turn into a fetch storm against
     the identity provider.
 
-    Subclasses supply ``provider``, ``configured``, ``_expected_issuers`` and
-    ``jwks_url``, and implement ``_principal`` to apply their own claim rules.
+    Subclasses supply ``provider``, ``_expected_issuers`` and ``jwks_url``,
+    may extend ``required_claims``, and implement ``_decoded`` to apply their
+    own claim rules and normalize the token.
     """
+
+    # Claims a token must carry to decode at all. Providers add their own.
+    required_claims: tuple[str, ...] = ("exp", "iss")
 
     def __init__(self) -> None:
         self._keys: dict[str, dict] = {}
@@ -152,24 +222,21 @@ class OIDCWorkloadVerifier(WorkloadIdentityVerifier):
         """Where this provider publishes its signing keys."""
 
     @abstractmethod
-    def _principal(self, claims: dict) -> WorkloadPrincipal:
-        """Apply provider claim rules and build the principal.
+    def _decoded(self, claims: dict) -> DecodedWorkloadToken:
+        """Apply provider claim rules and normalize the token.
 
         Raise ``TokenVerificationError`` for anything this provider requires
-        that the token does not satisfy (audience, tenant, app-only, ...).
+        that the token does not satisfy (app-only, a usable principal id, ...).
         Signature, expiry and issuer are already checked by the time this runs.
+        Audience and roles are not checked here: that is ``validate``'s job,
+        with values only the caller knows.
         """
 
     # ------------------------------------------------------------------
     # Verification
     # ------------------------------------------------------------------
 
-    async def verify(self, token: str) -> WorkloadPrincipal:
-        if not self.configured:
-            raise IdentityNotConfiguredError(
-                f"The {self.provider} workload identity verifier is not configured"
-            )
-
+    async def decode(self, token: str) -> DecodedWorkloadToken:
         import jwt
         from jwt.exceptions import PyJWTError
 
@@ -199,13 +266,12 @@ class OIDCWorkloadVerifier(WorkloadIdentityVerifier):
                 algorithms=ALLOWED_ALGORITHMS,
                 leeway=LEEWAY_SEC,
                 options={
-                    # Audience is checked by `_principal`, which knows the
-                    # provider's conventions; a plain `aud` check is wrong for
-                    # providers that put the relying party elsewhere.
+                    # Audience is checked by `DecodedWorkloadToken.validate`,
+                    # against values only the caller knows.
                     "verify_aud": False,
                     # Issuer is checked below against `_expected_issuers`, which
                     # may depend on the (now verified) claims themselves.
-                    "require": ["exp", "iss"],
+                    "require": list(self.required_claims),
                 },
             )
         except PyJWTError as exc:
@@ -217,7 +283,7 @@ class OIDCWorkloadVerifier(WorkloadIdentityVerifier):
             logger.warning("%s token from unexpected issuer %s", self.provider, issuer)
             raise TokenVerificationError("Token was issued by an unexpected issuer")
 
-        return self._principal(claims)
+        return self._decoded(claims)
 
     # ------------------------------------------------------------------
     # Key cache
@@ -320,8 +386,21 @@ class OIDCWorkloadVerifier(WorkloadIdentityVerifier):
 
 
 def normalize_audiences(audiences: Optional[Iterable[str]]) -> set[str]:
-    """Trim and drop empties from a caller-supplied audience list."""
+    """Trim and drop empties from a caller-supplied list of audiences or roles.
+
+    A bare string is refused: iterating it would yield its characters.
+    """
+    if isinstance(audiences, str):
+        raise TypeError("Pass a list of values, not a single string")
     return {a.strip() for a in (audiences or []) if a and a.strip()}
+
+
+def presented_roles(claims: dict) -> frozenset[str]:
+    """The `roles` on a token; any shape but a list of strings yields none."""
+    raw = claims.get("roles")
+    if isinstance(raw, list) and all(isinstance(r, str) for r in raw):
+        return frozenset(raw)
+    return frozenset()
 
 
 def presented_audiences(claims: dict) -> set[str]:
