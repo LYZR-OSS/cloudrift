@@ -35,6 +35,8 @@ Ten of the eleven categories (all but document) are self-contained packages unde
 
 Provider SDKs are imported **lazily inside the factory branch**, not at module top level, so a service installing only `cloudrift[aws]` never imports Azure or Google packages. Provider *modules* may import their own SDK at top level (`gcp_secret_manager.py` imports `google.cloud.secretmanager` directly) — the laziness lives in the factory that imports the module.
 
+The same goes one level up: `cloudrift/__init__.py` resolves each `get_*` factory on first access (a module `__getattr__` over `_FACTORIES`), never at import. Some category packages (`document`, `cache`) import their drivers at top level, so an eager import there would make every extra need `motor`/`pymongo`/`redis` — `cloudrift[identity]` alone would not import. When adding a category, add its factory to `_FACTORIES`, the `TYPE_CHECKING` block and `__all__`. The `identity-extra-alone` CI job guards this by installing only `.[identity]` and importing it.
+
 ### Document DB is different — no wrappers
 
 The document category deliberately has **no `base.py` ABC and no backend wrapper classes** (they were removed in the v0.2.0 refactor — don't reintroduce them). All three providers speak the MongoDB wire protocol, so `get_mongodb` returns a raw `motor` `AsyncIOMotorClient` and the caller uses Motor's native API directly. `documentdb.py`, `cosmos.py`, and `firestore.py` contain only plain `connect_*` factory functions (`connect_uri`, `connect_credentials`, `connect_tls_cert`; `connect_connection_string`, `connect_account_key`; `connect_oidc`, `connect_scram`, `connect_access_token`) that build the URI, translate construction failures to `DocumentConnectionError`, and return the client. The sync variant mirrors this exactly: `get_mongodb_sync` returns a raw `pymongo.MongoClient` via identical `connect_*` functions in `documentdb_sync.py`/`cosmos_sync.py`/`firestore_sync.py`. Cosmos here is the **MongoDB API** (keys-only auth — AAD tokens don't work at the wire-protocol layer), not the SQL/Core API.
@@ -49,10 +51,9 @@ It is the guest-side half of the `cloudrift.sandbox` wire protocol — the
 process that runs inside a Lambda MicroVM or ACA container and answers
 `GET /health` / `POST /exec` — and it ships in the same wheel as the client
 so the two can never drift apart on a release. It must stay **stdlib-only**
-and must **never import `cloudrift`**: `cloudrift/__init__.py` eagerly
-imports every category, and the `document`/`cache` categories pull in
-`motor`/`pymongo`/`redis` at import time, none of which a sandbox guest
-should need. `tests/test_sandbox_server.py::test_client_and_server_protocol_constants_agree`
+and must **never import `cloudrift`**: a guest runs on the stdlib alone, and
+the `document`/`cache` categories pull in `motor`/`pymongo`/`redis` at import
+time, none of which a sandbox guest should have. `tests/test_sandbox_server.py::test_client_and_server_protocol_constants_agree`
 guards the constants (`EXEC_PORT`, `WORKDIR`, `MAX_OUTPUT_BYTES`,
 `TIMEOUT_EXIT_CODE`) that are duplicated between this module and
 `cloudrift/sandbox/base.py` — update both sides together.
