@@ -195,6 +195,40 @@ async def test_claims_are_available_for_the_caller(verifier):
     assert decoded.claims["tid"] == TENANT
 
 
+async def test_claims_are_read_only(verifier):
+    decoded = await verifier.decode(_token())
+    with pytest.raises(TypeError):
+        decoded.claims["tid"] = OTHER_TENANT
+
+
+async def test_principal_is_hashable_and_claims_do_not_affect_equality(verifier):
+    principal = _validate(await verifier.decode(_token()))
+    later = _validate(await verifier.decode(_token(iat=int(time.time()) - 5)))
+    assert principal.claims["iat"] != later.claims["iat"]
+    assert principal == later
+    assert {principal, later} == {principal}
+
+
+# ---------------------------------------------------------------------------
+# Client id
+# ---------------------------------------------------------------------------
+
+async def test_v1_token_reads_only_appid(verifier):
+    decoded = await verifier.decode(_token(appid=None, azp=APPID))
+    assert decoded.client_id is None
+
+
+async def test_v2_token_reads_only_azp(verifier):
+    decoded = await verifier.decode(_v2_token(azp=None, appid=APPID))
+    assert decoded.client_id is None
+
+
+@pytest.mark.parametrize("appid", [{"x": 1}, 5, [APPID], "not-a-guid", APPID + "\n"])
+async def test_malformed_client_id_is_rejected(verifier, appid):
+    with pytest.raises(TokenVerificationError, match="malformed client id"):
+        await verifier.decode(_token(appid=appid))
+
+
 # ---------------------------------------------------------------------------
 # Version and issuer
 # ---------------------------------------------------------------------------
@@ -384,6 +418,25 @@ async def test_a_bare_string_is_not_taken_as_a_list(verifier):
     decoded = await verifier.decode(_token())
     with pytest.raises(TypeError):
         decoded.validate(audiences=AUDIENCE, required_roles=[ROLE])
+
+
+@pytest.mark.parametrize("audiences", [[AUDIENCE, 5], [AUDIENCE, {"a": 1}]])
+async def test_a_non_string_audience_is_a_type_error(verifier, audiences):
+    """A configuration error, not a raw AttributeError from `.strip()`."""
+    decoded = await verifier.decode(_token())
+    with pytest.raises(TypeError, match="Expected string values"):
+        _validate(decoded, audiences=audiences)
+
+
+async def test_a_non_string_role_is_a_type_error(verifier):
+    decoded = await verifier.decode(_token())
+    with pytest.raises(TypeError, match="Expected string values"):
+        _validate(decoded, roles=(ROLE, 5))
+
+
+async def test_none_entries_are_skipped(verifier):
+    principal = _validate(await verifier.decode(_token()), audiences=(None, AUDIENCE), roles=(ROLE, None))
+    assert principal.principal_id == OID
 
 
 # ---------------------------------------------------------------------------

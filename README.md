@@ -864,7 +864,7 @@ verifier = get_workload_verifier("entra")
 decoded = await verifier.decode(bearer_token)
 decoded.principal_id   # the managed identity's object id (oid)
 decoded.tenant_id      # the Entra tenant the token was issued by
-decoded.client_id      # appid (v1.0) / azp (v2.0)
+decoded.client_id      # appid (v1.0) / azp (v2.0); None if absent
 decoded.version        # "1.0" or "2.0"
 decoded.audiences      # aud, as a set
 decoded.roles          # roles, as a set
@@ -879,6 +879,9 @@ principal = decoded.validate(
 `decode` alone **authorizes nothing**: a token the workload holds for another
 API (Graph, Key Vault, ...) decodes just as well. Only `validate` returns a
 `WorkloadPrincipal`, so code that acts on a caller should require that type.
+That is a convention rather than enforcement — the dataclass can be constructed
+directly, as tests do — so never build one from untrusted input. Its `claims`
+are a read-only copy for logging and take no part in equality or hashing.
 `validate` refuses to run with no audiences or no roles
 (`IdentityNotConfiguredError`), so neither check can be left out by accident.
 
@@ -897,6 +900,11 @@ Both decode. `ver` selects the issuer (`sts.windows.net/<tid>/` for 1.0,
 an unknown `ver` is refused. A v1.0 `aud` is whatever the caller requested
 (the Application ID URI or the client id); a v2.0 `aud` is always the client
 id — so accept both.
+
+Not supported yet: Entra apps with **custom signing keys** (for example via a
+claims-mapping policy). Entra publishes those only at
+`.../discovery/v2.0/keys?appid=<client id>`, not in the `common` key set, so
+such tokens are rejected as signed by an unknown key.
 
 The errors are kept distinct so a service can answer correctly:
 

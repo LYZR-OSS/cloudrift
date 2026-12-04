@@ -33,7 +33,12 @@ id); a v2.0 token's is always the client id.
 
 ``oid`` is the durable object id of the managed identity or service principal
 and becomes ``principal_id``. ``appid`` (v1.0) / ``azp`` (v2.0) is the
-application id and becomes ``client_id``.
+application id and becomes ``client_id``: read only from the claim of the
+token's own ``ver``, None when absent, and rejected when not a GUID.
+
+Not supported: apps with **custom signing keys** (e.g. a claims-mapping policy).
+Entra publishes those keys only at ``.../discovery/v2.0/keys?appid=<client id>``,
+not in the ``common`` key set, so such tokens fail as signed by an unknown key.
 """
 
 from __future__ import annotations
@@ -58,6 +63,8 @@ logger = logging.getLogger(__name__)
 V1_ISSUER = "https://sts.windows.net/{tenant_id}/"
 V2_ISSUER = "https://login.microsoftonline.com/{tenant_id}/v2.0"
 ISSUER_BY_VERSION = {"1.0": V1_ISSUER, "2.0": V2_ISSUER}
+# The application id claim of each version.
+CLIENT_ID_CLAIM_BY_VERSION = {"1.0": "appid", "2.0": "azp"}
 # The tenant-independent key set. Entra signs every tenant's tokens with these
 # keys, which is why the issuer -- not the key -- carries the tenant.
 DEFAULT_JWKS_URL = "https://login.microsoftonline.com/common/discovery/v2.0/keys"
@@ -121,13 +128,18 @@ class EntraWorkloadVerifier(OIDCWorkloadVerifier):
             logger.warning("Entra token has no usable oid (%r)", object_id)
             raise TokenVerificationError("Token carries no object id")
 
+        client_id = claims.get(CLIENT_ID_CLAIM_BY_VERSION[claims["ver"]])
+        if client_id is not None and not (isinstance(client_id, str) and _GUID.fullmatch(client_id)):
+            logger.warning("Entra token for oid=%s has a malformed client id (%r)", object_id, client_id)
+            raise TokenVerificationError("Token carries a malformed client id")
+
         return DecodedWorkloadToken(
             provider="entra",
             issuer=claims["iss"],
             principal_id=object_id,
             # Already bound to `iss` by `_expected_issuers`.
             tenant_id=claims["tid"],
-            client_id=claims.get("appid") or claims.get("azp"),
+            client_id=client_id,
             version=claims["ver"],
             audiences=frozenset(presented_audiences(claims)),
             roles=presented_roles(claims),

@@ -23,7 +23,8 @@ import logging
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Optional
+from types import MappingProxyType
+from typing import Any, Iterable, Mapping, Optional
 
 from cloudrift.core.exceptions import (
     IdentityNotConfiguredError,
@@ -59,7 +60,8 @@ class _WorkloadTokenFields:
     should key its own registration on. ``client_id`` is the application id
     where the provider distinguishes the two, and is None where it does not.
     ``version`` is the provider's token format (Entra: ``1.0`` / ``2.0``),
-    kept for logging. ``claims`` holds the raw claims, also for logging.
+    kept for logging. ``claims`` holds the raw claims, also for logging; it is
+    a read-only copy and takes no part in equality or hashing.
     """
 
     provider: str
@@ -70,15 +72,23 @@ class _WorkloadTokenFields:
     version: Optional[str] = None
     audiences: frozenset[str] = frozenset()
     roles: frozenset[str] = frozenset()
-    claims: dict[str, Any] = field(default_factory=dict, repr=False)
+    claims: Mapping[str, Any] = field(default_factory=dict, repr=False, compare=False, hash=False)
+
+    def __post_init__(self) -> None:
+        # Read-only, so the claims a caller logs are the ones that were checked;
+        # and excluded from hashing above, since a dict is unhashable.
+        object.__setattr__(self, "claims", MappingProxyType(dict(self.claims)))
 
 
 @dataclass(frozen=True)
 class WorkloadPrincipal(_WorkloadTokenFields):
     """A token that was decoded **and** validated for this relying party.
 
-    Only ``DecodedWorkloadToken.validate`` returns one, so code that acts on a
-    caller -- issues a credential, grants access -- should require this type.
+    Within cloudrift only ``DecodedWorkloadToken.validate`` returns one, so
+    code that acts on a caller -- issues a credential, grants access -- should
+    require this type. That guarantee is a convention, not enforcement: the
+    class can still be constructed directly (tests do), so never build one
+    from untrusted input.
     """
 
 
@@ -106,6 +116,7 @@ class DecodedWorkloadToken(_WorkloadTokenFields):
 
         Raises:
             IdentityNotConfiguredError: ``audiences`` or ``required_roles`` is empty.
+            TypeError: either argument is a bare string or holds a non-string.
             TokenVerificationError: the token was issued for another audience.
             MissingRoleError: the token lacks a required role.
         """
@@ -388,11 +399,22 @@ class OIDCWorkloadVerifier(WorkloadIdentityVerifier):
 def normalize_audiences(audiences: Optional[Iterable[str]]) -> set[str]:
     """Trim and drop empties from a caller-supplied list of audiences or roles.
 
-    A bare string is refused: iterating it would yield its characters.
+    A bare string is refused: iterating it would yield its characters. So is a
+    non-string entry: it is a configuration error, and must not surface as an
+    ``AttributeError`` from ``.strip()``. ``None`` entries are skipped like
+    empty ones.
     """
     if isinstance(audiences, str):
         raise TypeError("Pass a list of values, not a single string")
-    return {a.strip() for a in (audiences or []) if a and a.strip()}
+    values = set()
+    for value in audiences or []:
+        if value is None:
+            continue
+        if not isinstance(value, str):
+            raise TypeError(f"Expected string values, got {type(value).__name__}")
+        if value.strip():
+            values.add(value.strip())
+    return values
 
 
 def presented_roles(claims: dict) -> frozenset[str]:
