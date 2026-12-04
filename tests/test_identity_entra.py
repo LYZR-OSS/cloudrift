@@ -225,8 +225,9 @@ async def test_v2_token_reads_only_azp(verifier):
 
 @pytest.mark.parametrize("appid", [{"x": 1}, 5, [APPID], "not-a-guid", APPID + "\n"])
 async def test_malformed_client_id_is_rejected(verifier, appid):
+    token = _token(appid=appid)
     with pytest.raises(TokenVerificationError, match="malformed client id"):
-        await verifier.decode(_token(appid=appid))
+        await verifier.decode(token)
 
 
 # ---------------------------------------------------------------------------
