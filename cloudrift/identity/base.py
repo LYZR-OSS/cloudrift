@@ -23,8 +23,7 @@ import logging
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from types import MappingProxyType
-from typing import Any, Iterable, Mapping, Optional
+from typing import Any, Iterable, Optional
 
 from cloudrift.core.exceptions import (
     IdentityNotConfiguredError,
@@ -60,8 +59,8 @@ class _WorkloadTokenFields:
     should key its own registration on. ``client_id`` is the application id
     where the provider distinguishes the two, and is None where it does not.
     ``version`` is the provider's token format (Entra: ``1.0`` / ``2.0``),
-    kept for logging. ``claims`` holds the raw claims, also for logging; it is
-    a read-only copy and takes no part in equality or hashing.
+    kept for logging. ``claims`` holds the raw claims, also for logging; it
+    takes no part in equality or hashing, since a dict is unhashable.
     """
 
     provider: str
@@ -72,12 +71,7 @@ class _WorkloadTokenFields:
     version: Optional[str] = None
     audiences: frozenset[str] = frozenset()
     roles: frozenset[str] = frozenset()
-    claims: Mapping[str, Any] = field(default_factory=dict, repr=False, compare=False, hash=False)
-
-    def __post_init__(self) -> None:
-        # Read-only, so the claims a caller logs are the ones that were checked;
-        # and excluded from hashing above, since a dict is unhashable.
-        object.__setattr__(self, "claims", MappingProxyType(dict(self.claims)))
+    claims: dict[str, Any] = field(default_factory=dict, repr=False, compare=False, hash=False)
 
 
 @dataclass(frozen=True)

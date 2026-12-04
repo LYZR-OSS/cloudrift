@@ -881,7 +881,7 @@ API (Graph, Key Vault, ...) decodes just as well. Only `validate` returns a
 `WorkloadPrincipal`, so code that acts on a caller should require that type.
 That is a convention rather than enforcement — the dataclass can be constructed
 directly, as tests do — so never build one from untrusted input. Its `claims`
-are a read-only copy for logging and take no part in equality or hashing.
+are for logging and take no part in equality or hashing.
 `validate` refuses to run with no audiences or no roles
 (`IdentityNotConfiguredError`), so neither check can be left out by accident.
 

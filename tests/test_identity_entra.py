@@ -18,6 +18,10 @@ The properties worth protecting, in order of blast radius if one regressed:
 """
 
 import asyncio
+import copy
+import dataclasses
+import json
+import pickle
 import time
 
 import httpx
@@ -195,10 +199,13 @@ async def test_claims_are_available_for_the_caller(verifier):
     assert decoded.claims["tid"] == TENANT
 
 
-async def test_claims_are_read_only(verifier):
-    decoded = await verifier.decode(_token())
-    with pytest.raises(TypeError):
-        decoded.claims["tid"] = OTHER_TENANT
+async def test_principal_and_claims_stay_serializable(verifier):
+    """Callers log claims as JSON and cache or queue principals."""
+    principal = _validate(await verifier.decode(_token()))
+    assert json.loads(json.dumps(principal.claims))["tid"] == TENANT
+    assert copy.deepcopy(principal) == principal
+    assert pickle.loads(pickle.dumps(principal)) == principal
+    assert dataclasses.asdict(principal)["claims"]["oid"] == OID
 
 
 async def test_principal_is_hashable_and_claims_do_not_affect_equality(verifier):
