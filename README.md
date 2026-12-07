@@ -1,6 +1,6 @@
 # cloudrift
 
-Cloud-agnostic abstraction for **storage**, **messaging**, **document databases**, **cache**, **secrets**, **SQL**, **crypto (KMS)**, **pub/sub**, **email**, and **code sandboxes** — built for Lyzr microservices.
+Cloud-agnostic abstraction for **storage**, **messaging**, **document databases**, **cache**, **secrets**, **SQL**, **crypto (KMS)**, **pub/sub**, **email**, **code sandboxes**, and **workload identity** — built for Lyzr microservices.
 
 - **Async-first.** Every public method is `async def`, backed by native-async SDK clients (`aiobotocore`, `azure.*.aio`, `gcloud-aio-storage`, the Google async GAPIC clients, `motor`, `redis.asyncio`, `aiosmtplib`) — no thread-pool wrapping.
 - **Drop-in providers.** Same interface across AWS, Azure, GCP, and self-hosted backends. Swap `s3` ↔ `azure_blob` ↔ `gcs` (or `sqs` ↔ `azure_bus` ↔ `gcp_pubsub`, `documentdb` ↔ `cosmos` ↔ `firestore`, `redis` ↔ `elasticache` ↔ `azure_redis` ↔ `memorystore`, `ses` ↔ `azure_acs` ↔ `smtp`) by changing one string.
@@ -17,12 +17,18 @@ Cloud-agnostic abstraction for **storage**, **messaging**, **document databases*
 | Crypto (KMS) | KMS | Key Vault keys | Cloud KMS | — |
 | Pub/Sub | SNS | Event Grid | Pub/Sub | — |
 | Email | SES | Communication Services | — (see note) | SMTP |
+| Workload identity | — (see note) | Entra (managed identity / workload identity federation) | — (see note) | — |
 | Sandbox | Lambda MicroVMs | Container Apps dynamic sessions | — | E2B |
 
 > **GCP email:** Google Cloud has no transactional email service (no SES/ACS
 > equivalent — the App Engine Mail API is legacy). On GCP, use the `smtp`
 > provider pointed at SendGrid, Mailgun, or Postmark. That is the intended path,
 > not a missing feature.
+
+> **Workload identity on AWS/GCP:** EKS (IRSA) and GKE Workload Identity issue
+> OIDC tokens of the same shape, and `OIDCWorkloadVerifier` is provider-neutral
+> precisely so they drop in. They are simply not implemented yet — an honest
+> gap, not a design limit. Add a provider module and a factory branch.
 
 ---
 
@@ -36,6 +42,7 @@ pip install "cloudrift[azure]"        # Blob + Service Bus + Cosmos + ACS Email 
 pip install "cloudrift[gcp]"          # GCS + Pub/Sub + Firestore + Secret Manager + KMS + Redis client
 pip install "cloudrift[cache]"        # Just Redis (any flavour)
 pip install "cloudrift[email]"        # Just raw SMTP (aiosmtplib)
+pip install "cloudrift[identity]"     # Workload identity token verification (no cloud SDK)
 pip install "cloudrift[sandbox-aws]"    # Lambda MicroVMs sandbox client
 pip install "cloudrift[sandbox-azure]"  # Container Apps dynamic sessions sandbox client
 pip install "cloudrift[sandbox-e2b]"    # E2B sandbox client
@@ -831,3 +838,82 @@ for cents. Two do not, and skip by default:
 > *versions* can be destroyed. The teardown script destroys the versions (stopping the
 > ~$0.06/version/month charge) but the ring and key remain in the project forever. This
 > is the only resource here that outlives teardown.
+
+---
+
+## Workload identity
+
+Verifies that a caller is a particular **cloud-managed workload identity**, so
+one service can authenticate another with no shared secret. The workload asks
+its own cloud platform for a token at runtime; this checks the token and
+reports the principal behind it in one shape, whatever the provider or token
+version.
+
+Unlike the other categories this holds no cloud SDK client — it is an OIDC JWT
+verifier plus a JWKS cache — and it deliberately stops at *who is calling*.
+Mapping that principal to a tenant, authorizing it, or issuing your own
+credential is application logic and stays in the application.
+
+```python
+from cloudrift.identity import get_workload_verifier
+
+# Construct once at startup — the signing-key cache lives on the instance.
+verifier = get_workload_verifier("entra")
+
+# 1. Is the token genuine? Signature, expiry, issuer, provider rules.
+decoded = await verifier.decode(bearer_token)
+decoded.principal_id   # the managed identity's object id (oid)
+decoded.tenant_id      # the Entra tenant the token was issued by
+decoded.client_id      # appid (v1.0) / azp (v2.0); None if absent
+decoded.version        # "1.0" or "2.0"
+decoded.audiences      # aud, as a set
+decoded.roles          # roles, as a set
+
+# 2. Was it issued for *this* service? Both arguments are required.
+principal = decoded.validate(
+    audiences=["api://my-service", "<my app's client id>"],
+    required_roles=["Agents.Invoke"],
+)
+```
+
+`decode` alone **authorizes nothing**: a token the workload holds for another
+API (Graph, Key Vault, ...) decodes just as well. Only `validate` returns a
+`WorkloadPrincipal`, so code that acts on a caller should require that type.
+That is a convention rather than enforcement — the dataclass can be constructed
+directly, as tests do — so never build one from untrusted input. Its `claims`
+are for logging and take no part in equality or hashing.
+`validate` refuses to run with no audiences or no roles
+(`IdentityNotConfiguredError`), so neither check can be left out by accident.
+
+The verifier is **not pinned to a tenant**. A token's tenant is its own signed
+`tid` claim, and its issuer must be that same tenant's issuer, so the tenant
+reported is the one that issued the token. But anyone can create a tenant and
+obtain genuinely signed tokens for it, so **deciding which tenants and
+principals to trust is yours**: match `(tenant_id, principal_id)` against your
+own registrations, and reject anything unregistered. One verifier then serves
+every tenant you have registered.
+
+Entra issues **v1.0 and v2.0** tokens; which one a workload gets is set by the
+resource app registration (`requestedAccessTokenVersion`), not the workload.
+Both decode. `ver` selects the issuer (`sts.windows.net/<tid>/` for 1.0,
+`login.microsoftonline.com/<tid>/v2.0` for 2.0), the two are never mixed, and
+an unknown `ver` is refused. A v1.0 `aud` is whatever the caller requested
+(the Application ID URI or the client id); a v2.0 `aud` is always the client
+id — so accept both.
+
+Not supported yet: Entra apps with **custom signing keys** (for example via a
+claims-mapping policy). Entra publishes those only at
+`.../discovery/v2.0/keys?appid=<client id>`, not in the `common` key set, so
+such tokens are rejected as signed by an unknown key.
+
+The errors are kept distinct so a service can answer correctly:
+
+| Exception | Meaning | Typical HTTP |
+|---|---|---|
+| `TokenVerificationError` | bad, expired, or non-conforming token, or another audience | 401 |
+| `MissingRoleError` (a `TokenVerificationError`) | a genuine token for this audience without a required role | 403 |
+| `IdentityNotConfiguredError` | `validate` was called with no audiences or no roles | 503 |
+| `IdentityProviderUnavailableError` | the IdP's signing keys are unreachable | 503 |
+
+The last two are separate from the first on purpose: a forged token and an IdP
+outage are not the same event and must not be reported as the same error.

@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-`lyzr-cloudrift` is a cloud-agnostic abstraction layer for Lyzr microservices, covering ten categories: **storage**, **messaging**, **document DB**, **cache**, **secrets**, **SQL**, **crypto (KMS)**, **pub/sub**, **email**, and **sandbox**. Each category exposes the same interface across AWS, Azure, GCP, and (for cache/email) self-hosted backends, so a service swaps providers by changing a single string. Everything is **async-first** — public methods are `async def`, backed by native-async SDK clients (`aiobotocore`, `azure.*.aio`, `gcloud-aio-storage`, Google async GAPIC clients, `motor`, `redis.asyncio`, `aiosmtplib`); there is no thread-pool wrapping. The one deliberate exception: the document category also exposes an **optional sync factory** (`get_mongodb_sync`, returns a plain `pymongo` client) for callers on sync frameworks.
+`lyzr-cloudrift` is a cloud-agnostic abstraction layer for Lyzr microservices, covering eleven categories: **storage**, **messaging**, **document DB**, **cache**, **secrets**, **SQL**, **crypto (KMS)**, **pub/sub**, **email**, **sandbox**, and **workload identity**. Each category exposes the same interface across AWS, Azure, GCP, and (for cache/email) self-hosted backends, so a service swaps providers by changing a single string. Everything is **async-first** — public methods are `async def`, backed by native-async SDK clients (`aiobotocore`, `azure.*.aio`, `gcloud-aio-storage`, Google async GAPIC clients, `motor`, `redis.asyncio`, `aiosmtplib`); there is no thread-pool wrapping. The one deliberate exception: the document category also exposes an **optional sync factory** (`get_mongodb_sync`, returns a plain `pymongo` client) for callers on sync frameworks.
 
 ## Commands
 
@@ -27,13 +27,15 @@ CI: pushes to `develop` test + publish to TestPyPI; pushes to `main` test + publ
 
 ## Architecture
 
-Nine of the ten categories (all but document) are self-contained packages under `cloudrift/` following an identical three-part shape:
+Ten of the eleven categories (all but document) are self-contained packages under `cloudrift/` following an identical three-part shape:
 
 1. **`base.py`** — an `ABC` defining the provider-neutral interface (e.g. `StorageBackend`, `CacheBackend`, `MessagingBackend`). All `@abstractmethod`s are async. Concrete, non-abstract helpers (`__aenter__`/`__aexit__`, `health_check`, default `pipeline`) live here too.
 2. **Per-provider modules** — e.g. `s3.py` + `azure_blob.py`, `redis_standalone.py` + `redis_elasticache.py` + `redis_azure.py`. Each subclasses the ABC and is constructed **only** via `from_*` classmethods (`from_iam_role`, `from_access_key`, `from_connection_string`, `from_managed_identity`, etc.) — never a bare `__init__` with credentials.
 3. **`__init__.py`** — a `get_*` factory function that selects the provider and routes to the right `from_*` constructor.
 
 Provider SDKs are imported **lazily inside the factory branch**, not at module top level, so a service installing only `cloudrift[aws]` never imports Azure or Google packages. Provider *modules* may import their own SDK at top level (`gcp_secret_manager.py` imports `google.cloud.secretmanager` directly) — the laziness lives in the factory that imports the module.
+
+The same goes one level up: `cloudrift/__init__.py` resolves each `get_*` factory on first access (a module `__getattr__` over `_FACTORIES`), never at import. Some category packages (`document`, `cache`) import their drivers at top level, so an eager import there would make every extra need `motor`/`pymongo`/`redis` — `cloudrift[identity]` alone would not import. Subpackages (`cloudrift.cache`, `cloudrift.core`, ...) resolve the same way, and `cloudrift.core.exceptions` (dependency-free) is imported up front, so `cloudrift.<category>` and `cloudrift.core.exceptions` stay reachable after a bare `import cloudrift`. A module below a category (e.g. `cloudrift.core.azure_credentials`) needs its own import. When adding a category, add its factory to `_FACTORIES`, the `TYPE_CHECKING` block and `__all__`. The `identity-extra-alone` CI job guards this by installing only `.[identity]` and importing it.
 
 ### Document DB is different — no wrappers
 
@@ -49,10 +51,9 @@ It is the guest-side half of the `cloudrift.sandbox` wire protocol — the
 process that runs inside a Lambda MicroVM or ACA container and answers
 `GET /health` / `POST /exec` — and it ships in the same wheel as the client
 so the two can never drift apart on a release. It must stay **stdlib-only**
-and must **never import `cloudrift`**: `cloudrift/__init__.py` eagerly
-imports every category, and the `document`/`cache` categories pull in
-`motor`/`pymongo`/`redis` at import time, none of which a sandbox guest
-should need. `tests/test_sandbox_server.py::test_client_and_server_protocol_constants_agree`
+and must **never import `cloudrift`**: a guest runs on the stdlib alone, and
+the `document`/`cache` categories pull in `motor`/`pymongo`/`redis` at import
+time, none of which a sandbox guest should have. `tests/test_sandbox_server.py::test_client_and_server_protocol_constants_agree`
 guards the constants (`EXEC_PORT`, `WORKDIR`, `MAX_OUTPUT_BYTES`,
 `TIMEOUT_EXIT_CODE`) that are duplicated between this module and
 `cloudrift/sandbox/base.py` — update both sides together.
@@ -105,9 +106,64 @@ The four Redis backends (`redis`, `elasticache`, `azure_redis`, `memorystore`) s
 
 Memorystore differs from the other two managed Redis products in its **defaults**, and the constructors deliberately match the product rather than the house style: AUTH and in-transit encryption are both opt-in on Memorystore, so `from_auth_string` defaults to `ssl=False` (ElastiCache and Azure default to TLS on). Its server certificate is signed by a per-instance CA absent from the system trust store, so `from_server_ca_cert` makes `ssl_ca_certs` a **required** positional-ish argument instead of the optional one it is elsewhere — TLS without it always fails verification. Don't "harmonize" these defaults; they encode real product behavior.
 
+### Workload identity is a verifier, not a client
+
+The `identity` category breaks two house patterns on purpose, and both are
+load-bearing:
+
+- **It holds no cloud SDK.** `get_workload_verifier` returns an OIDC JWT
+  verifier plus a JWKS cache. The `identity` extra is `pyjwt` + `httpx`
+  and pulls in neither `azure-identity` nor `boto3` — the workload gets its own
+  token from its platform, and cloudrift only checks it. `close()` still exists
+  so the lifecycle matches every other category.
+- **It stops at identification.** `decode()` returns a `DecodedWorkloadToken`
+  (genuine, not yet authorized), and only its `validate(audiences=...,
+  required_roles=...)` returns a `WorkloadPrincipal`. Both arguments are
+  required and non-empty; don't give either a default, or a caller can skip the
+  check that stops tokens minted for other apps. Authorization, tenant mapping and credential issuance are the
+  caller's, and must not migrate in here — that is application policy, which is
+  exactly what this package has no business knowing.
+
+`OIDCWorkloadVerifier` in `base.py` owns the JWKS fetch/cache/rotate machinery
+and the rate limit on refetching an unknown `kid` (an unknown kid is also what
+a forged token looks like, so it must not become a fetch storm). A provider
+module supplies only `_expected_issuers`, `jwks_url`, `required_claims` and
+`_decoded`, where its own claim rules live and the token is normalized.
+
+`_expected_issuers(claims)` is called **after** signature verification and
+receives the verified claims, so a provider can derive its issuer from the
+token itself. Entra does exactly that: the verifier is **not pinned to a
+tenant**, and a token's `iss` must be the issuer of its **own** `tid` for its
+own `ver`: v1.0 (`sts.windows.net/<tid>/`) or v2.0
+(`login.microsoftonline.com/<tid>/v2.0`), never one for the other.
+Entra's signing keys are shared across tenants (hence the `common` JWKS), so
+this binding is what guarantees the reported `tenant_id` is the tenant that
+issued the token. Only the public cloud is supported; sovereign clouds (.us /
+.cn) are not implemented yet and would need their own issuer and JWKS hosts —
+still built from the token's `tid`, never a fixed issuer.
+
+Which tenants are *trusted* is deliberately not decided here: anyone can create
+a tenant and get signed tokens for it. The caller must match
+`(tenant_id, principal_id)` against its own registrations. Don't reintroduce a
+configured tenant to "help" — it would make one verifier per tenant and put
+tenant knowledge back into the application's config.
+
+Audiences are **mandatory** in `validate()` (it raises
+`IdentityNotConfiguredError` without them), unlike audience checks that are
+optional elsewhere: an unaudienced token is just "some token from some tenant"
+for any application. They are passed to `validate()` rather than the verifier
+so a caller can hold them per registration (each customer's app registration
+has its own client id) while one verifier serves everyone.
+
+Verifiers are constructed with a plain `__init__`, like the credential-free
+`env`/`file`/`memory` secrets backends: `from_*` names a credential source, and
+a verifier has none. When adding AWS (EKS/IRSA) or GCP (GKE Workload Identity),
+subclass `OIDCWorkloadVerifier` and add a factory branch — the base needs no
+change, which is the point of it being provider-neutral.
+
 ### Errors
 
-All backends raise from one hierarchy in `cloudrift/core/exceptions.py`, rooted at `CloudRiftError` with a per-category base (`StorageError`, `CacheError`, `MessagingError`, `DocumentError`, `SecretError`, `SQLError`, `CryptoError`, `PubSubError`, `EmailError`) and specific subclasses. Provider-native exceptions (`botocore.ClientError`, `RedisError`, `azure.core.exceptions.*`, `google.api_core.exceptions.*`, and `aiohttp.ClientResponseError` for GCS) are **caught and translated to this hierarchy at the backend boundary** — callers should only ever see cloudrift exceptions.
+All backends raise from one hierarchy in `cloudrift/core/exceptions.py`, rooted at `CloudRiftError` with a per-category base (`StorageError`, `CacheError`, `MessagingError`, `DocumentError`, `SecretError`, `SQLError`, `CryptoError`, `PubSubError`, `EmailError`, `IdentityError`) and specific subclasses. Provider-native exceptions (`botocore.ClientError`, `RedisError`, `azure.core.exceptions.*`, `google.api_core.exceptions.*`, and `aiohttp.ClientResponseError` for GCS) are **caught and translated to this hierarchy at the backend boundary** — callers should only ever see cloudrift exceptions.
 
 Match the *existing* provider's mapping for a category rather than inventing a better one: the GCP Pub/Sub fan-out backend falls back to `PubSubError` (not `PublishError`) on an unclassified publish failure precisely because the SNS backend does, and a caller catching `PublishError` must behave the same on either provider. GCP status mapping is by exception type, not code: `NotFound` → the category's not-found error, `PermissionDenied` → the permission error, and for Cloud KMS `FailedPrecondition` → `CryptoKeyNotFoundError` (a disabled or destroyed key version exists but is unusable — the analog of AWS `KeyUnavailableException`).
 
@@ -128,6 +184,7 @@ Backends hold one long-lived, connection-pooled async client meant to be constru
 | Crypto (KMS) | `get_crypto` | `aws_kms` | `azure_keyvault` | `gcp_kms` | — |
 | Pub/Sub | `get_pubsub` | `sns` | `azure_eventgrid` | `gcp_pubsub` | — |
 | Email | `get_email` | `ses` | `azure_acs` | — (use `smtp`) | `smtp` |
+| Workload identity | `get_workload_verifier` | — (not yet) | `entra` | — (not yet) | — |
 
 ## Known abstraction gaps
 

@@ -23,3 +23,34 @@ jobs:
 
       - name: Run tests
         run: uv run pytest tests/ -v --ignore=tests/integration
+
+  # An extra must work on its own: `cloudrift[identity]` installs no cloud SDK,
+  # so `import cloudrift` must not pull in another category's dependencies.
+  identity-extra-alone:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          python-version: "3.11"
+
+      # Locked versions, no dev group (it pulls in redis via fakeredis), and no
+      # build step: the project itself is put on PYTHONPATH instead of built.
+      - name: Install only the identity extra
+        run: uv sync --frozen --no-build --no-install-project --no-dev --extra identity
+
+      - name: Import and construct a verifier
+        working-directory: /tmp
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          "$GITHUB_WORKSPACE/.venv/bin/python" -c "
+          import cloudrift
+          import httpx, jwt  # imported lazily by the verifier, so check them here
+          assert jwt.algorithms.has_crypto, 'pyjwt[crypto] is missing cryptography'
+          from cloudrift.identity import get_workload_verifier
+          get_workload_verifier('entra')
+          "
