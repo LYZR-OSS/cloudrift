@@ -33,7 +33,9 @@ def get_workload_verifier(provider: str, **kwargs) -> WorkloadIdentityVerifier:
     Examples:
         verifier = get_workload_verifier("entra")
         decoded = await verifier.decode(token)
-        principal = decoded.validate(audiences=["api://my-service"], required_roles=["Agents.Invoke"])
+        principal = decoded.validate(
+            audiences=["api://my-service"], required_roles=["Agents.Invoke"]
+        )
 
     Note:
         AWS (EKS/IRSA) and GCP (GKE Workload Identity) issue comparable OIDC

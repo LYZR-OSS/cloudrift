@@ -713,7 +713,7 @@ async def test_attempt_is_stamped_even_if_the_fetch_raises(monkeypatch):
     results = await asyncio.gather(*(v.decode(t) for t in tokens), return_exceptions=True)
 
     assert attempts == 1
-    assert sum(isinstance(r, IdentityProviderUnavailableError) for r in results) == 9
+    assert all(isinstance(r, IdentityProviderUnavailableError) for r in results)
 
 
 async def test_cold_cache_retries_once_the_interval_has_passed(monkeypatch):
@@ -761,6 +761,51 @@ async def test_cached_keys_survive_a_failed_refetch(verifier, monkeypatch):
     principal = await verifier.decode(_token())
     assert principal.principal_id == OID
     assert attempts == 1  # the refresh was tried, failed, and the cache served
+
+
+async def test_key_rotation_during_an_outage_is_an_outage(verifier, monkeypatch):
+    """A genuine token with a key we could not load is a 503, not a forged-token 401."""
+    attempts = 0
+
+    async def _fail(self):
+        nonlocal attempts
+        attempts += 1
+        return None
+
+    monkeypatch.setattr(EntraWorkloadVerifier, "_fetch", _fail)
+    token = _token(kid="rotated-key")
+
+    with pytest.raises(IdentityProviderUnavailableError):
+        await verifier.decode(token)
+    # Inside the refetch interval: still an outage, and not refetched.
+    with pytest.raises(IdentityProviderUnavailableError):
+        await verifier.decode(token)
+    assert attempts == 1
+    # Known keys are still served meanwhile.
+    assert (await verifier.decode(_token())).principal_id == OID
+
+
+async def test_a_fetch_that_raises_serves_the_cache(verifier, monkeypatch):
+    async def _boom(self):
+        raise RuntimeError("unexpected")
+
+    monkeypatch.setattr(EntraWorkloadVerifier, "_fetch", _boom)
+    verifier._fetched_at = _stale()
+
+    assert (await verifier.decode(_token())).principal_id == OID
+
+
+async def test_stale_key_is_served_while_another_caller_refreshes(verifier, monkeypatch):
+    async def _never(self):
+        raise AssertionError("must not queue behind the refresh in progress")
+
+    monkeypatch.setattr(EntraWorkloadVerifier, "_fetch", _never)
+    verifier._fetched_at = _stale()
+
+    async with verifier._lock:  # a refresh is in progress
+        # Bounded: a regression would queue on the lock this test holds.
+        principal = await asyncio.wait_for(verifier.decode(_token()), timeout=2)
+    assert principal.principal_id == OID
 
 
 async def test_close_is_safe(verifier):

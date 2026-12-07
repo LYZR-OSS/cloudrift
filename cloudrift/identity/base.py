@@ -96,7 +96,9 @@ class DecodedWorkloadToken(_WorkloadTokenFields):
     Vault, ...) decodes just as well. Call ``validate`` before trusting it.
     """
 
-    def validate(self, *, audiences: Iterable[str], required_roles: Iterable[str]) -> WorkloadPrincipal:
+    def validate(
+        self, *, audiences: Iterable[str], required_roles: Iterable[str]
+    ) -> WorkloadPrincipal:
         """Check the token was issued for this relying party and holds its roles.
 
         Both arguments are required and must be non-empty: skipping either
@@ -165,7 +167,9 @@ class WorkloadIdentityVerifier(ABC):
         """
 
     async def close(self) -> None:
-        """Release the HTTP client. Default is a no-op."""
+        """A no-op by default: a verifier holds no long-lived client (each key
+        fetch opens its own). It exists so the lifecycle matches every other
+        category."""
 
     async def __aenter__(self) -> "WorkloadIdentityVerifier":
         return self
@@ -197,6 +201,9 @@ class OIDCWorkloadVerifier(WorkloadIdentityVerifier):
         # monotonic time of the last fetch attempt, successful or not; None
         # until the first one.
         self._last_attempt: Optional[float] = None
+        # Whether that attempt failed. An unknown kid after a failed fetch may
+        # be a key we could not load, so it is an outage rather than a bad token.
+        self._last_fetch_failed = False
         self._lock = asyncio.Lock()
 
     # ------------------------------------------------------------------
@@ -299,7 +306,9 @@ class OIDCWorkloadVerifier(WorkloadIdentityVerifier):
 
     async def _key_for(self, kid: Optional[str]) -> dict:
         key = self._keys.get(kid) if kid else None
-        if key is not None and not self._expired():
+        # Past its TTL a cached key still verifies; while another caller is
+        # refetching, use it instead of queueing behind that fetch.
+        if key is not None and (not self._expired() or self._lock.locked()):
             return key
 
         await self._refresh_for(kid)
@@ -322,35 +331,45 @@ class OIDCWorkloadVerifier(WorkloadIdentityVerifier):
                 and now - self._last_attempt < JWKS_MIN_REFETCH_INTERVAL_SEC
             )
             if recently_attempted:
-                if self._keys:
-                    # Serve what we have; an unknown kid inside the interval is
-                    # refused by the caller rather than refetched.
+                # Not refetched inside the interval. After a successful fetch an
+                # unknown kid is refused by the caller as a bad token; after a
+                # failed one -- or on a cold cache, which only a failure leaves
+                # -- fail fast as an outage instead of waiting out another fetch.
+                if self._keys and not self._missing_after_failure(kid):
                     return
-                # Cold cache and the last attempt failed moments ago (callers
-                # that queued on the lock behind it land here). Fail fast
-                # instead of each one waiting out another fetch timeout.
                 raise IdentityProviderUnavailableError(
                     f"Could not fetch signing keys from {self.jwks_url}"
                 )
 
             try:
                 keys = await self._fetch()
+            except Exception:
+                # Anything `_fetch` did not handle is still an unreachable
+                # provider to the caller, never a raw exception.
+                logger.exception("Could not fetch JWKS from %s", self.jwks_url)
+                keys = None
             finally:
                 # Stamped when the attempt ends -- however it ends -- so the
                 # interval is measured from the failure that callers queued
                 # behind it actually observed.
                 self._last_attempt = time.monotonic()
+            self._last_fetch_failed = keys is None
             if keys is None:
-                if not self._keys:
+                # Serve the cached keys rather than failing every request while
+                # the provider is briefly unreachable -- unless the token needs
+                # a key we could not load (e.g. a rotation during the outage).
+                if not self._keys or self._missing_after_failure(kid):
                     raise IdentityProviderUnavailableError(
                         f"Could not fetch signing keys from {self.jwks_url}"
                     )
-                # Serve the cached keys rather than failing every request while
-                # the provider is briefly unreachable.
                 return
 
             self._keys = keys
             self._fetched_at = now
+
+    def _missing_after_failure(self, kid: Optional[str]) -> bool:
+        """The token names a key we lack, and the last fetch failed to load keys."""
+        return self._last_fetch_failed and bool(kid) and kid not in self._keys
 
     async def _fetch(self) -> Optional[dict[str, dict]]:
         import httpx

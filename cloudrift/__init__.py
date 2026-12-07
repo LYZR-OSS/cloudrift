@@ -2,6 +2,11 @@ from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING
 
+# The shared error hierarchy is dependency-free, so load it up front: callers
+# write `except cloudrift.core.exceptions.CacheError` after a bare
+# `import cloudrift`, which the old eager category imports made work.
+from cloudrift.core import exceptions as _exceptions  # noqa: F401
+
 # Each factory is imported on first use, not here: some categories import their
 # drivers at module level, so an eager import would make every extra need every
 # other extra's dependencies (e.g. `cloudrift[identity]` failing on `motor`).
@@ -37,11 +42,22 @@ if TYPE_CHECKING:
 
 def __getattr__(name: str):
     module = _FACTORIES.get(name)
-    if module is None:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    value = getattr(import_module(module), name)
-    globals()[name] = value  # cache: later lookups skip __getattr__
-    return value
+    if module is not None:
+        value = getattr(import_module(module), name)
+        globals()[name] = value  # cache: later lookups skip __getattr__
+        return value
+    if not name.startswith("_"):
+        # A subpackage (`cloudrift.cache`, `cloudrift.core`, ...), imported on
+        # first access: the eager imports used to make these reachable after a
+        # bare `import cloudrift`. Importing it also sets it on this module.
+        try:
+            return import_module(f"{__name__}.{name}")
+        except ModuleNotFoundError as exc:
+            # Only "no such subpackage" becomes an AttributeError; a missing
+            # dependency inside a real one (e.g. redis) still surfaces as is.
+            if exc.name != f"{__name__}.{name}":
+                raise
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def __dir__():

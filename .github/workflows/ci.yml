@@ -49,6 +49,8 @@ jobs:
         run: |
           "$GITHUB_WORKSPACE/.venv/bin/python" -c "
           import cloudrift
+          import httpx, jwt  # imported lazily by the verifier, so check them here
+          assert jwt.algorithms.has_crypto, 'pyjwt[crypto] is missing cryptography'
           from cloudrift.identity import get_workload_verifier
           get_workload_verifier('entra')
           "

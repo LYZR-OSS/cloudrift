@@ -129,8 +129,11 @@ class EntraWorkloadVerifier(OIDCWorkloadVerifier):
             raise TokenVerificationError("Token carries no object id")
 
         client_id = claims.get(CLIENT_ID_CLAIM_BY_VERSION[claims["ver"]])
-        if client_id is not None and not (isinstance(client_id, str) and _GUID.fullmatch(client_id)):
-            logger.warning("Entra token for oid=%s has a malformed client id (%r)", object_id, client_id)
+        well_formed = isinstance(client_id, str) and _GUID.fullmatch(client_id)
+        if client_id is not None and not well_formed:
+            logger.warning(
+                "Entra token for oid=%s has a malformed client id (%r)", object_id, client_id
+            )
             raise TokenVerificationError("Token carries a malformed client id")
 
         return DecodedWorkloadToken(
