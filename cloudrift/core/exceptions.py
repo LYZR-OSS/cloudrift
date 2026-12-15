@@ -171,13 +171,30 @@ class SandboxTransferError(SandboxError):
 
 
 # Function (serverless invoke) exceptions
-class FunctionInvokeError(CloudRiftError):
-    """Base exception for function invocation failures (transport, permission, not found)."""
+class FunctionError(CloudRiftError):
+    """Base exception for function invocation operations."""
 
 
-class FunctionThrottled(FunctionInvokeError):
+class FunctionInvokeError(FunctionError):
+    """Raised when an invocation fails for a reason with no more specific subclass."""
+
+
+class FunctionNotFoundError(FunctionError):
+    """Raised when the referenced function (or version/alias) does not exist."""
+
+
+class FunctionPermissionError(FunctionError):
+    """Raised when the caller is not allowed to invoke the function."""
+
+
+class FunctionThrottledError(FunctionError):
     """Raised when the provider rejects the invocation due to concurrency or rate limits."""
 
 
-class FunctionTimeout(FunctionInvokeError):
-    """Raised when an invocation does not complete within its timeout."""
+class FunctionTimeoutError(FunctionError):
+    """Raised when no response arrives within the invocation timeout.
+
+    Only the wait is abandoned: a remote invocation (e.g. Lambda) keeps running
+    server-side until it finishes or hits its own timeout, so retrying on this
+    error may execute the function twice.
+    """

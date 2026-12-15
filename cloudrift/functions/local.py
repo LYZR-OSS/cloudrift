@@ -5,7 +5,7 @@ import signal
 import sys
 import time
 
-from cloudrift.core.exceptions import FunctionInvokeError, FunctionTimeout
+from cloudrift.core.exceptions import FunctionInvokeError, FunctionTimeoutError
 from cloudrift.functions.base import FunctionBackend, InvokeResult
 
 # Runs inside the child interpreter. The handler's own prints are redirected to
@@ -41,8 +41,9 @@ class LocalFunctionBackend(FunctionBackend):
     ``handler`` is ``"module:callable"``; the callable receives the event dict
     and returns a dict (it may be ``async``). It is the local stand-in for a
     deployed function, so ``invoke``'s ``name`` is accepted for interface
-    parity and otherwise ignored. A timed-out invocation kills the child's
-    whole process group before raising ``FunctionTimeout``.
+    parity and otherwise ignored. A call without ``timeout`` waits up to
+    ``default_timeout``. A timed-out invocation kills the child's whole
+    process group before raising ``FunctionTimeoutError``.
 
     This is process isolation only, not a sandbox: the child runs with this
     process's privileges and, unless ``env`` is given, its environment.
@@ -55,6 +56,7 @@ class LocalFunctionBackend(FunctionBackend):
         python: str | None = None,
         cwd: str | None = None,
         env: dict[str, str] | None = None,
+        default_timeout: float = 30.0,
     ) -> None:
         module_name, sep, attr = handler.partition(":")
         if not (module_name and sep and attr):
@@ -63,8 +65,14 @@ class LocalFunctionBackend(FunctionBackend):
         self._python = python or sys.executable
         self._cwd = cwd
         self._env = env
+        self._default_timeout = default_timeout
 
-    async def invoke(self, name: str, payload: dict, *, timeout: float = 30) -> InvokeResult:
+    async def invoke(
+        self, name: str, payload: dict, *, timeout: float | None = None
+    ) -> InvokeResult:
+        """Run the handler on ``payload``; a non-JSON-serializable payload raises ``TypeError``."""
+        if timeout is None:
+            timeout = self._default_timeout
         body = json.dumps(payload).encode("utf-8")
         start = time.monotonic()
         proc = await asyncio.create_subprocess_exec(
@@ -86,7 +94,7 @@ class LocalFunctionBackend(FunctionBackend):
             self._kill(proc)
             await proc.wait()
             if isinstance(e, TimeoutError):
-                raise FunctionTimeout(f"Function {name!r} timed out after {timeout}s") from e
+                raise FunctionTimeoutError(f"Function {name!r} timed out after {timeout}s") from e
             raise
         duration_ms = int((time.monotonic() - start) * 1000)
 

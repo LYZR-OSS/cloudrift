@@ -760,7 +760,7 @@ backend = get_functions("aws_lambda", region="us-east-1")
 # Local: a `module:callable` run in a fresh subprocess per call (no extra needed)
 backend = get_functions("local", handler="mypkg.handler:handle")
 
-result = await backend.invoke("my-function", {"key": "value"}, timeout=30)
+result = await backend.invoke("my-function", {"key": "value"}, timeout=30)  # None: backend default
 result.payload      # dict response, or None when the function raised
 result.error        # the function's error message, or None
 result.status_code  # provider status code (200 for a completed invoke)
@@ -769,11 +769,19 @@ await backend.close()
 ```
 
 A function that raises returns an `InvokeResult` with `error` set. Invocation
-failures raise instead: `FunctionThrottled` (Lambda `TooManyRequestsException`),
-`FunctionTimeout` (no response within `timeout`; the local backend kills the
-subprocess), and `FunctionInvokeError` (everything else, and the base of both).
+failures raise instead, all subclasses of `FunctionError`:
+`FunctionThrottledError` (Lambda `TooManyRequestsException`),
+`FunctionNotFoundError`, `FunctionPermissionError`, `FunctionTimeoutError`
+(no response within `timeout`; the local backend kills the subprocess), and
+`FunctionInvokeError` (everything else). A non-JSON-serializable payload raises
+`TypeError`.
+
 The Lambda client disables retries by default (`max_attempts=1`), because a
-retried invoke runs the function twice.
+retried invoke runs the function twice. For the same reason, note that a
+client-side `timeout` only stops waiting: the Lambda keeps running server-side,
+so retrying on `FunctionTimeoutError` may execute it twice. `timeout=None` waits
+up to the client's `read_timeout` (900s by default); the local backend uses its
+`default_timeout` (30s).
 
 The local handler receives the event dict on stdin and returns a dict (sync or
 `async`); anything it prints goes to stderr. It is process isolation only, not
@@ -813,7 +821,8 @@ from cloudrift.core.exceptions import (
     CacheKeyNotFoundError, CacheConnectionError, CacheError,
     EmailError, EmailSendError,
     RecipientRejectedError, SenderUnverifiedError, EmailThrottledError,
-    FunctionInvokeError, FunctionThrottled, FunctionTimeout,
+    FunctionError, FunctionInvokeError, FunctionNotFoundError,
+    FunctionPermissionError, FunctionThrottledError, FunctionTimeoutError,
 )
 
 try:

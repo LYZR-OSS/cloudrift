@@ -6,9 +6,16 @@ import os
 import textwrap
 
 import pytest
-from botocore.exceptions import ClientError, ReadTimeoutError
+from botocore.exceptions import ClientError, EndpointConnectionError, ReadTimeoutError
 
-from cloudrift.core.exceptions import FunctionInvokeError, FunctionThrottled, FunctionTimeout
+from cloudrift.core.exceptions import (
+    FunctionError,
+    FunctionInvokeError,
+    FunctionNotFoundError,
+    FunctionPermissionError,
+    FunctionThrottledError,
+    FunctionTimeoutError,
+)
 from cloudrift.functions import get_functions
 from cloudrift.functions.aws_lambda import AWSLambdaBackend
 from cloudrift.functions.local import LocalFunctionBackend
@@ -60,6 +67,10 @@ def _response(body, *, function_error=None, status=200):
     return resp
 
 
+def _client_error(code: str) -> ClientError:
+    return ClientError({"Error": {"Code": code}}, "Invoke")
+
+
 async def test_lambda_success_sends_request_response():
     fake = _FakeLambda(_response({"results": [1]}))
     result = await _lambda(fake).invoke("fn", {"a": 1})
@@ -86,34 +97,66 @@ async def test_lambda_function_error_without_json_body():
     assert result.error == "Unhandled"
 
 
+async def test_lambda_invalid_json_without_function_error_is_error():
+    result = await _lambda(_FakeLambda(_response(b"not json"))).invoke("fn", {})
+    assert result.payload is None
+    assert result.error == "Function returned invalid JSON"
+
+
 async def test_lambda_non_object_payload_is_error():
     result = await _lambda(_FakeLambda(_response([1, 2]))).invoke("fn", {})
     assert result.payload is None and result.error
 
 
-async def test_lambda_throttle_raises_function_throttled():
-    exc = ClientError({"Error": {"Code": "TooManyRequestsException"}}, "Invoke")
-    with pytest.raises(FunctionThrottled):
-        await _lambda(_FakeLambda(exc=exc)).invoke("fn", {})
+async def test_lambda_unserializable_payload_raises_type_error():
+    fake = _FakeLambda(_response({}))
+    with pytest.raises(TypeError):
+        await _lambda(fake).invoke("fn", {"x": object()})
+    assert fake.calls == []
 
 
-async def test_lambda_other_client_error_raises_invoke_error():
-    exc = ClientError({"Error": {"Code": "ResourceNotFoundException"}}, "Invoke")
-    with pytest.raises(FunctionInvokeError) as info:
+@pytest.mark.parametrize(
+    "code, expected",
+    [
+        ("TooManyRequestsException", FunctionThrottledError),
+        ("ThrottlingException", FunctionThrottledError),
+        ("ResourceNotFoundException", FunctionNotFoundError),
+        ("AccessDeniedException", FunctionPermissionError),
+        # VPC ENI throttling during setup: caller back-off does not fix it.
+        ("EC2ThrottledException", FunctionInvokeError),
+        ("ServiceException", FunctionInvokeError),
+    ],
+)
+async def test_lambda_client_error_mapping(code, expected):
+    with pytest.raises(expected) as info:
+        await _lambda(_FakeLambda(exc=_client_error(code))).invoke("fn", {})
+    assert type(info.value) is expected
+    assert isinstance(info.value, FunctionError)
+
+
+async def test_lambda_botocore_error_raises_invoke_error():
+    exc = EndpointConnectionError(endpoint_url="https://lambda")
+    with pytest.raises(FunctionInvokeError):
         await _lambda(_FakeLambda(exc=exc)).invoke("fn", {})
-    assert not isinstance(info.value, (FunctionThrottled, FunctionTimeout))
 
 
 async def test_lambda_read_timeout_raises_function_timeout():
     exc = ReadTimeoutError(endpoint_url="https://lambda")
-    with pytest.raises(FunctionTimeout):
+    with pytest.raises(FunctionTimeoutError):
         await _lambda(_FakeLambda(exc=exc)).invoke("fn", {})
 
 
 async def test_lambda_call_timeout_raises_function_timeout():
     fake = _FakeLambda(_response({}), delay=5)
-    with pytest.raises(FunctionTimeout):
+    with pytest.raises(FunctionTimeoutError):
         await _lambda(fake).invoke("fn", {}, timeout=0.05)
+
+
+async def test_lambda_default_timeout_defers_to_read_timeout():
+    # No client-side deadline: a response slower than any small default still arrives.
+    fake = _FakeLambda(_response({"ok": True}), delay=0.1)
+    result = await _lambda(fake).invoke("fn", {})
+    assert result.payload == {"ok": True}
 
 
 async def test_lambda_close_exits_client_context():
@@ -128,6 +171,78 @@ async def test_lambda_close_exits_client_context():
     backend._client_cm = _CM()
     await backend.close()
     assert _CM.exited and backend._client is None
+
+
+# --- lazy client lifecycle (_ensure) ---------------------------------------
+
+
+class _ClientCM:
+    def __init__(self, client, fail: bool = False) -> None:
+        self.client, self.fail = client, fail
+        self.exited = False
+
+    async def __aenter__(self):
+        await asyncio.sleep(0.01)  # yield, so concurrent callers race on the lock
+        if self.fail:
+            raise RuntimeError("client setup failed")
+        return self.client
+
+    async def __aexit__(self, *exc):
+        self.exited = True
+
+
+def _patch_create_client(monkeypatch, backend, cms):
+    calls = []
+
+    def create_client(service, **kwargs):
+        calls.append((service, kwargs))
+        return cms[len(calls) - 1]
+
+    monkeypatch.setattr(backend._session, "create_client", create_client)
+    return calls
+
+
+async def test_ensure_creates_one_client_for_concurrent_invokes(monkeypatch):
+    backend = AWSLambdaBackend.from_iam_role(region="eu-west-1")
+    fake = _FakeLambda()
+    fake.invoke = lambda **kw: asyncio.sleep(0, _response({"ok": 1}))
+    cm = _ClientCM(fake)
+    calls = _patch_create_client(monkeypatch, backend, [cm])
+
+    results = await asyncio.gather(*(backend.invoke("fn", {}) for _ in range(5)))
+
+    assert [r.payload for r in results] == [{"ok": 1}] * 5
+    assert len(calls) == 1
+    service, kwargs = calls[0]
+    assert service == "lambda"
+    assert kwargs["config"].retries == {"total_max_attempts": 1, "mode": "standard"}
+    await backend.close()
+    assert cm.exited
+
+
+async def test_ensure_resets_after_failed_enter_and_retries(monkeypatch):
+    backend = AWSLambdaBackend.from_iam_role()
+    good = _FakeLambda(_response({"ok": 2}))
+    calls = _patch_create_client(
+        monkeypatch, backend, [_ClientCM(None, fail=True), _ClientCM(good)]
+    )
+
+    with pytest.raises(RuntimeError):
+        await backend.invoke("fn", {})
+    assert backend._client is None and backend._client_cm is None
+
+    result = await backend.invoke("fn", {})
+    assert result.payload == {"ok": 2}
+    assert len(calls) == 2
+
+
+def test_from_iam_role_and_profile_configure_session():
+    iam = AWSLambdaBackend.from_iam_role(region="ap-south-1")
+    assert iam._session.get_config_variable("region") == "ap-south-1"
+    prof = AWSLambdaBackend.from_profile("dev", region="us-west-2", read_timeout=60.0)
+    assert prof._session.profile == "dev"
+    assert prof._session.get_config_variable("region") == "us-west-2"
+    assert prof._config.read_timeout == 60.0
 
 
 def test_factory_routes_lambda_constructors(monkeypatch):
@@ -224,12 +339,38 @@ async def test_local_crashed_process_raises(handlers):
 
 
 async def test_local_timeout_kills_process(handlers, tmp_path):
+    # timeout omitted: the backend's default_timeout applies.
+    backend = get_functions(
+        "local", handler="fn_handlers:slow", cwd=str(handlers), default_timeout=2
+    )
     pidfile = tmp_path / "pid"
-    with pytest.raises(FunctionTimeout):
-        await _local(handlers, "slow").invoke("x", {"pidfile": str(pidfile)}, timeout=2)
+    with pytest.raises(FunctionTimeoutError):
+        await backend.invoke("x", {"pidfile": str(pidfile)})
     pid = int(pidfile.read_text())
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
+
+
+async def test_local_cancellation_kills_process(handlers, tmp_path):
+    pidfile = tmp_path / "pid"
+    task = asyncio.create_task(
+        _local(handlers, "slow").invoke("x", {"pidfile": str(pidfile)}, timeout=30)
+    )
+    for _ in range(100):  # wait until the child has started the handler
+        if pidfile.exists() and pidfile.read_text():
+            break
+        await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pidfile.read_text()), 0)
+
+
+async def test_backend_is_an_async_context_manager(handlers):
+    async with _local(handlers, "echo") as backend:
+        result = await backend.invoke("x", {"k": 1})
+    assert result.payload == {"echo": {"k": 1}}
 
 
 def test_local_rejects_malformed_handler():

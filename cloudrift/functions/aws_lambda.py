@@ -7,19 +7,30 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError, ReadTimeoutError
 
 from cloudrift.core.aws_session import build_session
-from cloudrift.core.exceptions import FunctionInvokeError, FunctionThrottled, FunctionTimeout
+from cloudrift.core.exceptions import (
+    FunctionInvokeError,
+    FunctionNotFoundError,
+    FunctionPermissionError,
+    FunctionThrottledError,
+    FunctionTimeoutError,
+)
 from cloudrift.functions.base import FunctionBackend, InvokeResult
 
-_THROTTLE_CODES = frozenset(
-    {"TooManyRequestsException", "EC2ThrottledException", "ThrottlingException"}
-)
+# Caller-rate / concurrency throttling only. `EC2ThrottledException` is
+# deliberately absent: Lambda returns it (502) when EC2 throttles VPC ENI setup
+# for the function, which backing off on the caller side does not fix, so it
+# falls through to FunctionInvokeError.
+_THROTTLE_CODES = frozenset({"TooManyRequestsException", "ThrottlingException"})
+_PERMISSION_CODES = frozenset({"AccessDeniedException", "AccessDenied"})
 
 
 class AWSLambdaBackend(FunctionBackend):
     """AWS Lambda backend (``Invoke`` with ``RequestResponse``, native async via ``aiobotocore``).
 
     Retries are disabled by default: a retried ``Invoke`` after a read timeout
-    runs the function twice, which callers must opt into explicitly.
+    runs the function twice, which callers must opt into explicitly. A call
+    without ``timeout`` waits up to ``read_timeout`` (default 900s, Lambda's
+    maximum run time).
 
     Use one of the class methods to construct:
     - ``from_access_key`` — static credentials (+ optional session token)
@@ -129,7 +140,17 @@ class AWSLambdaBackend(FunctionBackend):
     # FunctionBackend implementation
     # ------------------------------------------------------------------
 
-    async def invoke(self, name: str, payload: dict, *, timeout: float = 30) -> InvokeResult:
+    async def invoke(
+        self, name: str, payload: dict, *, timeout: float | None = None
+    ) -> InvokeResult:
+        """Invoke ``name`` synchronously (``RequestResponse``).
+
+        ``timeout=None`` waits up to the client's ``read_timeout``. A shorter
+        ``timeout`` only stops waiting: the Lambda invocation keeps running
+        server-side, so retrying on ``FunctionTimeoutError`` may run it twice.
+        A payload that is not JSON-serializable raises ``TypeError`` — a caller
+        bug, not an invocation failure.
+        """
         body = json.dumps(payload).encode("utf-8")
         client = await self._ensure()
         start = time.monotonic()
@@ -141,13 +162,17 @@ class AWSLambdaBackend(FunctionBackend):
                 async with response["Payload"] as stream:
                     raw = await stream.read()
         except TimeoutError as e:
-            raise FunctionTimeout(f"Function {name!r} timed out after {timeout}s") from e
+            raise FunctionTimeoutError(f"Function {name!r} timed out after {timeout}s") from e
         except ReadTimeoutError as e:
-            raise FunctionTimeout(f"Function {name!r} timed out: {e}") from e
+            raise FunctionTimeoutError(f"Function {name!r} timed out: {e}") from e
         except ClientError as e:
             code = e.response.get("Error", {}).get("Code", "")
             if code in _THROTTLE_CODES:
-                raise FunctionThrottled(f"Function {name!r} throttled: {code}") from e
+                raise FunctionThrottledError(f"Function {name!r} throttled: {code}") from e
+            if code == "ResourceNotFoundException":
+                raise FunctionNotFoundError(f"Function not found: {name!r}") from e
+            if code in _PERMISSION_CODES:
+                raise FunctionPermissionError(f"Access denied invoking function {name!r}") from e
             raise FunctionInvokeError(f"Function {name!r} invoke failed: {code}") from e
         except BotoCoreError as e:
             raise FunctionInvokeError(f"Function {name!r} invoke failed: {e}") from e

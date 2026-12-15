@@ -37,7 +37,7 @@ Documentation = "https://github.com/LYZR-OSS/cloudrift#readme"
 [project.optional-dependencies]
 aws = [
     "aiobotocore>=3.9.1",     # native async S3 / SQS / SNS / Secrets Manager / SES / KMS / Lambda MicroVMs
-    "aiohttp>=3.14.3",        # security floor for aiobotocore transitive (GHSA-mfx4-hv73-q22v, GHSA-cq5v-8q36-5273)
+    "aiohttp>=3.14.4",        # security floor for aiobotocore transitive (aiohttp<3.14.4 advisories, e.g. GHSA-h4cc-hm5h-fmm9)
     "motor>=3.3.0",           # async MongoDB driver for DocumentDB
     "pymongo[aws]>=4.6.3",    # sync MongoDB driver + MONGODB-AWS IAM auth (pymongo-auth-aws)
     "redis[hiredis]>=5.0.0",  # ElastiCache (also used by standalone)
@@ -60,9 +60,9 @@ gcp = [
     "gcloud-aio-storage>=9.0.0",            # native async GCS (no first-party async client)
     # Direct import, not just a transitive: storage/gcs.py translates
     # aiohttp.ClientResponseError at the backend boundary. Same security floor as
-    # the aws extra (GHSA-mfx4-hv73-q22v, GHSA-cq5v-8q36-5273) — without it a
+    # the aws extra (aiohttp<3.14.4 advisories, e.g. GHSA-h4cc-hm5h-fmm9) — without it a
     # gcp-only install resolves an unpinned, vulnerable aiohttp.
-    "aiohttp>=3.14.3",
+    "aiohttp>=3.14.4",
     "google-cloud-pubsub>=2.20.0",          # async Pub/Sub (messaging + pub/sub categories)
     "google-cloud-secret-manager>=2.18.0",  # async Secret Manager
     "google-cloud-kms>=2.21.0",             # async Cloud KMS
@@ -87,19 +87,19 @@ identity = [
 ]
 sandbox-aws = [
     "aiobotocore>=3.9.1",     # control plane: Lambda MicroVMs (RunMicrovm, tokens, lifecycle)
-    "aiohttp>=3.14.3",        # data plane: per-microVM HTTPS exec endpoint
+    "aiohttp>=3.14.4",        # data plane: per-microVM HTTPS exec endpoint
 ]
 sandbox-azure = [
     "azure-identity>=1.16.1",
     "azure-containerapps-sandbox>=0.1.0b4",
-    "aiohttp>=3.14.3",
+    "aiohttp>=3.14.4",
 ]
 sandbox-e2b = [
     "e2b>=2.51.0",
 ]
 functions-aws = [
     "aiobotocore>=3.9.1",     # Lambda Invoke (RequestResponse)
-    "aiohttp>=3.14.3",        # security floor for aiobotocore transitive (GHSA-mfx4-hv73-q22v, GHSA-cq5v-8q36-5273)
+    "aiohttp>=3.14.4",        # security floor for aiobotocore transitive (aiohttp<3.14.4 advisories, e.g. GHSA-h4cc-hm5h-fmm9)
 ]
 # SQL connection + auth backends (one extra per engine — install only what you use).
 sql-postgres = [
@@ -132,7 +132,7 @@ sql = [
 ]
 all = [
     "aiobotocore>=3.9.1",
-    "aiohttp>=3.14.3",
+    "aiohttp>=3.14.4",
     "motor>=3.3.0",
     "pymongo[aws]>=4.7",
     "google-auth>=2.28.0",

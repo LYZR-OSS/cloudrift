@@ -11,7 +11,10 @@ def test_subpackages_are_reachable_after_a_bare_import():
     code = (
         "import cloudrift; "
         "cloudrift.core.exceptions.CacheError; "
-        "cloudrift.identity.get_workload_verifier"
+        "cloudrift.core.exceptions.FunctionError; "
+        "cloudrift.identity.get_workload_verifier; "
+        "cloudrift.functions.get_functions; "
+        "assert cloudrift.get_functions is cloudrift.functions.get_functions"
     )
     subprocess.run([sys.executable, "-c", code], check=True)
 

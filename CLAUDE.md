@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-`lyzr-cloudrift` is a cloud-agnostic abstraction layer for Lyzr microservices, covering eleven categories: **storage**, **messaging**, **document DB**, **cache**, **secrets**, **SQL**, **crypto (KMS)**, **pub/sub**, **email**, **sandbox**, and **workload identity**. Each category exposes the same interface across AWS, Azure, GCP, and (for cache/email) self-hosted backends, so a service swaps providers by changing a single string. Everything is **async-first** — public methods are `async def`, backed by native-async SDK clients (`aiobotocore`, `azure.*.aio`, `gcloud-aio-storage`, Google async GAPIC clients, `motor`, `redis.asyncio`, `aiosmtplib`); there is no thread-pool wrapping. The one deliberate exception: the document category also exposes an **optional sync factory** (`get_mongodb_sync`, returns a plain `pymongo` client) for callers on sync frameworks.
+`lyzr-cloudrift` is a cloud-agnostic abstraction layer for Lyzr microservices, covering twelve categories: **storage**, **messaging**, **document DB**, **cache**, **secrets**, **SQL**, **crypto (KMS)**, **pub/sub**, **email**, **sandbox**, **functions**, and **workload identity**. Each category exposes the same interface across AWS, Azure, GCP, and (for cache/email) self-hosted backends, so a service swaps providers by changing a single string. Everything is **async-first** — public methods are `async def`, backed by native-async SDK clients (`aiobotocore`, `azure.*.aio`, `gcloud-aio-storage`, Google async GAPIC clients, `motor`, `redis.asyncio`, `aiosmtplib`); there is no thread-pool wrapping. The one deliberate exception: the document category also exposes an **optional sync factory** (`get_mongodb_sync`, returns a plain `pymongo` client) for callers on sync frameworks.
 
 ## Commands
 
@@ -27,7 +27,7 @@ CI: pushes to `develop` test + publish to TestPyPI; pushes to `main` test + publ
 
 ## Architecture
 
-Ten of the eleven categories (all but document) are self-contained packages under `cloudrift/` following an identical three-part shape:
+Eleven of the twelve categories (all but document) are self-contained packages under `cloudrift/` following an identical three-part shape:
 
 1. **`base.py`** — an `ABC` defining the provider-neutral interface (e.g. `StorageBackend`, `CacheBackend`, `MessagingBackend`). All `@abstractmethod`s are async. Concrete, non-abstract helpers (`__aenter__`/`__aexit__`, `health_check`, default `pipeline`) live here too.
 2. **Per-provider modules** — e.g. `s3.py` + `azure_blob.py`, `redis_standalone.py` + `redis_elasticache.py` + `redis_azure.py`. Each subclasses the ABC and is constructed **only** via `from_*` classmethods (`from_iam_role`, `from_access_key`, `from_connection_string`, `from_managed_identity`, etc.) — never a bare `__init__` with credentials.
@@ -57,6 +57,29 @@ time, none of which a sandbox guest should have. `tests/test_sandbox_server.py::
 guards the constants (`EXEC_PORT`, `WORKDIR`, `MAX_OUTPUT_BYTES`,
 `TIMEOUT_EXIT_CODE`) that are duplicated between this module and
 `cloudrift/sandbox/base.py` — update both sides together.
+
+### Functions — invoke only, and a timeout is not a cancel
+
+`get_functions` returns a `FunctionBackend` whose single operation is a
+synchronous `invoke(name, payload, *, timeout=None) -> InvokeResult`. It never
+deploys or configures functions. A function that *ran and raised* is a
+returned `InvokeResult` with `error` set (Lambda's `FunctionError` header);
+only invocation failures raise (`FunctionNotFoundError`,
+`FunctionPermissionError`, `FunctionThrottledError`, `FunctionTimeoutError`,
+else `FunctionInvokeError`, all under `FunctionError`).
+
+Two Lambda choices are load-bearing: botocore retries default to **one attempt**
+(a retried `Invoke` runs the function twice), and `timeout=None` waits up to the
+client's `read_timeout` (900s, Lambda's maximum). A shorter `timeout` only
+abandons the wait — the invocation keeps running server-side — so don't add
+retry-on-timeout inside the backend. `EC2ThrottledException` (VPC ENI setup) is
+deliberately not mapped to `FunctionThrottledError`, since caller back-off does
+not fix it.
+
+The `local` provider runs `module:callable` in a fresh `python -c` subprocess per
+call (JSON on stdin/stdout, handler prints redirected to stderr) and kills the
+whole process group on timeout. It is a dev/test stand-in with the caller's
+privileges, **not** a sandbox — never point it at untrusted code.
 
 ### Two factory-dispatch styles — don't conflate them
 
@@ -163,7 +186,7 @@ change, which is the point of it being provider-neutral.
 
 ### Errors
 
-All backends raise from one hierarchy in `cloudrift/core/exceptions.py`, rooted at `CloudRiftError` with a per-category base (`StorageError`, `CacheError`, `MessagingError`, `DocumentError`, `SecretError`, `SQLError`, `CryptoError`, `PubSubError`, `EmailError`, `IdentityError`) and specific subclasses. Provider-native exceptions (`botocore.ClientError`, `RedisError`, `azure.core.exceptions.*`, `google.api_core.exceptions.*`, and `aiohttp.ClientResponseError` for GCS) are **caught and translated to this hierarchy at the backend boundary** — callers should only ever see cloudrift exceptions.
+All backends raise from one hierarchy in `cloudrift/core/exceptions.py`, rooted at `CloudRiftError` with a per-category base (`StorageError`, `CacheError`, `MessagingError`, `DocumentError`, `SecretError`, `SQLError`, `CryptoError`, `PubSubError`, `EmailError`, `SandboxError`, `FunctionError`, `IdentityError`) and specific subclasses. Provider-native exceptions (`botocore.ClientError`, `RedisError`, `azure.core.exceptions.*`, `google.api_core.exceptions.*`, and `aiohttp.ClientResponseError` for GCS) are **caught and translated to this hierarchy at the backend boundary** — callers should only ever see cloudrift exceptions.
 
 Match the *existing* provider's mapping for a category rather than inventing a better one: the GCP Pub/Sub fan-out backend falls back to `PubSubError` (not `PublishError`) on an unclassified publish failure precisely because the SNS backend does, and a caller catching `PublishError` must behave the same on either provider. GCP status mapping is by exception type, not code: `NotFound` → the category's not-found error, `PermissionDenied` → the permission error, and for Cloud KMS `FailedPrecondition` → `CryptoKeyNotFoundError` (a disabled or destroyed key version exists but is unusable — the analog of AWS `KeyUnavailableException`).
 
