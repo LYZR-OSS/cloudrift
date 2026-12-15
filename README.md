@@ -46,6 +46,7 @@ pip install "cloudrift[identity]"     # Workload identity token verification (no
 pip install "cloudrift[sandbox-aws]"    # Lambda MicroVMs sandbox client
 pip install "cloudrift[sandbox-azure]"  # Container Apps dynamic sessions sandbox client
 pip install "cloudrift[sandbox-e2b]"    # E2B sandbox client
+pip install "cloudrift[functions-aws]" # AWS Lambda function invoke client
 pip install "cloudrift[all]"          # Everything
 ```
 
@@ -745,6 +746,40 @@ EXPOSE 8080 9000
 CMD ["python3", "-u", "-m", "cloudrift_sandbox_server"]
 ```
 
+## Functions
+
+`get_functions(provider, **kwargs)` returns a `FunctionBackend` that invokes a
+serverless function synchronously and waits for its JSON response.
+
+```python
+from cloudrift.functions import get_functions
+
+# AWS Lambda (Invoke, RequestResponse) — IAM role, access key, or profile_name
+backend = get_functions("aws_lambda", region="us-east-1")
+
+# Local: a `module:callable` run in a fresh subprocess per call (no extra needed)
+backend = get_functions("local", handler="mypkg.handler:handle")
+
+result = await backend.invoke("my-function", {"key": "value"}, timeout=30)
+result.payload      # dict response, or None when the function raised
+result.error        # the function's error message, or None
+result.status_code  # provider status code (200 for a completed invoke)
+result.duration_ms
+await backend.close()
+```
+
+A function that raises returns an `InvokeResult` with `error` set. Invocation
+failures raise instead: `FunctionThrottled` (Lambda `TooManyRequestsException`),
+`FunctionTimeout` (no response within `timeout`; the local backend kills the
+subprocess), and `FunctionInvokeError` (everything else, and the base of both).
+The Lambda client disables retries by default (`max_attempts=1`), because a
+retried invoke runs the function twice.
+
+The local handler receives the event dict on stdin and returns a dict (sync or
+`async`); anything it prints goes to stderr. It is process isolation only, not
+a sandbox — the child runs with the caller's privileges and, unless `env=` is
+given, its environment.
+
 ## Connection pooling & lifecycle
 
 Every backend holds **one long-lived async client** that is reused across all operations. This is the single biggest perf knob:
@@ -778,6 +813,7 @@ from cloudrift.core.exceptions import (
     CacheKeyNotFoundError, CacheConnectionError, CacheError,
     EmailError, EmailSendError,
     RecipientRejectedError, SenderUnverifiedError, EmailThrottledError,
+    FunctionInvokeError, FunctionThrottled, FunctionTimeout,
 )
 
 try:

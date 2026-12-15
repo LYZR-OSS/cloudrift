@@ -168,3 +168,16 @@ class SandboxPermissionError(SandboxError):
 
 class SandboxTransferError(SandboxError):
     """Raised when a file transfer in or out of a sandbox is incomplete or corrupt."""
+
+
+# Function (serverless invoke) exceptions
+class FunctionInvokeError(CloudRiftError):
+    """Base exception for function invocation failures (transport, permission, not found)."""
+
+
+class FunctionThrottled(FunctionInvokeError):
+    """Raised when the provider rejects the invocation due to concurrency or rate limits."""
+
+
+class FunctionTimeout(FunctionInvokeError):
+    """Raised when an invocation does not complete within its timeout."""

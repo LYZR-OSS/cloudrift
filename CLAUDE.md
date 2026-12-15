@@ -185,6 +185,7 @@ Backends hold one long-lived, connection-pooled async client meant to be constru
 | Pub/Sub | `get_pubsub` | `sns` | `azure_eventgrid` | `gcp_pubsub` | — |
 | Email | `get_email` | `ses` | `azure_acs` | — (use `smtp`) | `smtp` |
 | Workload identity | `get_workload_verifier` | — (not yet) | `entra` | — (not yet) | — |
+| Functions | `get_functions` | `aws_lambda` | — (not yet) | — (not yet) | `local` (subprocess) |
 
 ## Known abstraction gaps
 
