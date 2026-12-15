@@ -24,6 +24,7 @@ _FACTORIES = {
     "get_email": "cloudrift.email",
     "get_sandbox": "cloudrift.sandbox",
     "get_workload_verifier": "cloudrift.identity",
+    "get_functions": "cloudrift.functions",
 }
 
 if TYPE_CHECKING:
@@ -38,6 +39,7 @@ if TYPE_CHECKING:
     from cloudrift.email import get_email
     from cloudrift.sandbox import get_sandbox
     from cloudrift.identity import get_workload_verifier
+    from cloudrift.functions import get_functions
 
 
 def __getattr__(name: str):
@@ -82,4 +84,5 @@ __all__ = [
     "get_email",
     "get_sandbox",
     "get_workload_verifier",
+    "get_functions",
 ]
