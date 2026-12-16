@@ -216,3 +216,16 @@ def test_cosmos_connect_failure_wrapped(monkeypatch):
     monkeypatch.setattr(mod, "MongoClient", boom)
     with pytest.raises(DocumentConnectionError, match="Failed to connect to Cosmos DB"):
         get_mongodb_sync("cosmos", account="a", account_key="k")
+
+
+@pytest.mark.parametrize(
+    "auth",
+    [
+        {"connection_string": "mongodb://acct:key@acct.mongo.cosmos.azure.com:10255/?ssl=true"},
+        {"account": "acct", "account_key": "key"},
+    ],
+)
+def test_cosmos_forwards_extra_client_options(recorder, auth):
+    # Parity with documentdb/firestore: options such as tz_aware reach the client.
+    get_mongodb_sync("cosmos", tz_aware=True, **auth)
+    assert recorder.instances[-1].kwargs["tz_aware"] is True
