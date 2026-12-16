@@ -471,6 +471,115 @@ doc = users.find_one({"name": "Alice"})
 client.close()
 ```
 
+### Optional timestamps and version checks
+
+`get_mongodb` still returns raw Motor. `cloudrift.document.stamping` is a
+separate, opt-in layer you put over your own database handle so every write
+carries `created_at` / `updated_at` without each call site setting them, and
+so read-modify-write updates can refuse to overwrite a newer write:
+
+```python
+from cloudrift.document.stamping import StampedDatabase, StampPolicy
+
+db = StampedDatabase(
+    client["lyzr"],
+    overrides={
+        "agents": StampPolicy(version="version"),                         # + optimistic concurrency
+        "credentials": StampPolicy(created="createdAt", updated="updatedAt"),
+        "kb_parse_jobs": None,                                            # left unstamped
+    },
+)
+
+await db["users"].insert_one({"name": "Alice"})          # created_at + updated_at
+await db["users"].update_one({"name": "Alice"}, {"$set": {"age": 30}})       # updated_at
+await db["users"].update_one({"name": "Bob"}, {"$set": {"age": 1}}, upsert=True)
+                                                          # created_at via $setOnInsert
+
+agent = await db["agents"].find_one({"_id": oid})
+await db["agents"].update_one_if_version(                # DocumentVersionConflictError
+    {"_id": oid}, {"$set": changes},                     # if another write landed
+    expected_version=agent.get("version"),               # since the read
+)
+```
+
+Inserts get `created_at` (unless the document already has one) and `updated_at`;
+updates get `updated_at` in `$set`, and upserts get `created_at` in
+`$setOnInsert`; replacements get `updated_at` only and must carry their own
+`created_at`; `bulk_write` operations are stamped the same way. Reads and every
+other method pass straight through. Pass `stamp=False` on a call to send it
+unchanged, or use `.unstamped` for the raw collection. The layer is async-only.
+
+Wrap a whole read-modify-write in `retry_on_conflict` to re-run it against the
+newer document instead of failing. The function must re-read, not just re-send:
+
+```python
+from cloudrift.document.stamping import retry_on_conflict
+
+async def rename():
+    agent = await db["agents"].find_one({"_id": oid})
+    await db["agents"].update_one_if_version(
+        {"_id": oid}, {"$set": {"name": new_name}}, agent.get("version"))
+
+await retry_on_conflict(rename, attempts=3)
+```
+
+**Who made the change.** Name `created_by` / `updated_by` fields in a policy and
+set the actor once per request; every write in that request (and the tasks it
+starts) records it. With no actor set, `updated_by` is written as `None` rather
+than left naming the previous writer.
+
+```python
+from cloudrift.document.stamping import StampPolicy, set_actor, reset_actor, acting_as
+
+db = StampedDatabase(client["lyzr"], policy=StampPolicy(
+    created_by="created_by", updated_by="updated_by"))
+
+@app.middleware("http")
+async def attribute_writes(request, call_next):
+    token = set_actor(request.state.user_id)
+    try:
+        return await call_next(request)
+    finally:
+        reset_actor(token)
+
+with acting_as("system:scheduler"):      # background jobs name themselves
+    await db["runs"].insert_one(run)
+```
+
+**Duplicate documents.** Only a unique index on the upsert's filter fields stops
+two concurrent upserts from inserting two documents. Once the index exists, the
+losing upsert gets `DuplicateKeyError`; the layer retries it once, so it updates
+the winner's document instead of failing (MongoDB 4.2+ does this itself for
+plain equality filters; Cosmos DB and DocumentDB don't document it, so the layer
+doesn't rely on it). Bulk upserts and
+upserts inside a transaction are not retried. Turn it off with
+`StampedDatabase(..., retry_duplicate_upserts=False)`. Existing duplicates make
+the index build fail, so list them first:
+
+```python
+from cloudrift.document.stamping import find_duplicates
+
+for group in await find_duplicates(db["tools_v2"], ["org_id", "name"]):
+    print(group.key, group.count, group.ids)   # merge or delete, then create the index
+```
+
+**Seeing how often it happens.** Version conflicts and upsert retries are logged
+on `cloudrift.document.stamping`, and reported to an optional observer:
+
+```python
+from cloudrift.document.stamping import StampCounter
+
+counter = StampCounter()
+db = StampedDatabase(client["lyzr"], observer=counter)
+counter.snapshot()   # {"version_conflict": {"agents": 3}, "upsert_retry": {"tools_v2": 1}}
+```
+
+Dates are written as timezone-aware UTC. Motor returns them *naive* unless the
+client is opened with `tz_aware=True` (`get_mongodb(..., tz_aware=True)` passes
+it through); either way they are the same instant, but don't flip an existing
+service without checking its datetime comparisons, since naive and aware values
+cannot be compared.
+
 ---
 
 ## Cache
@@ -528,6 +637,34 @@ count = await cache.incr("hits:home")
 ok = await cache.ping()
 await cache.close()
 ```
+
+### Read-through caching with safe invalidation
+
+`cloudrift.cache.loader.CachedLoader` caches one read path (agent by id, API key
+to org, ...) on any cache backend. Deleting a cached key after a write leaves a
+window where a reader that loaded the old value just before the write stores it
+just after, and it is served until the TTL expires. `CachedLoader` stamps each
+value with a per-key and per-namespace generation token and serves it only while
+those are current; `invalidate` replaces the token, so a late stale store is
+never served.
+
+```python
+from bson import json_util
+from cloudrift.cache.loader import CachedLoader
+
+agents = CachedLoader(cache, "agent", ttl=300,
+                      encode=json_util.dumps, decode=json_util.loads)
+
+agent = await agents.get_or_load(agent_id, lambda: db.agents.find_one({"_id": agent_id}))
+
+await db.agents.update_one({"_id": agent_id}, {"$set": changes})
+await agents.invalidate(agent_id)        # after the write; invalidate_all() for the namespace
+```
+
+A hit is one `MGET`. Concurrent misses for a key in one process share a single
+load, and every caller gets its own copy. `None` is not cached unless
+`cache_none=True`. If the cache is unreachable, reads fall through to the loader
+and `invalidate` logs and returns `False` instead of failing the write.
 
 ---
 

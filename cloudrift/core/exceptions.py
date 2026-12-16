@@ -38,6 +38,12 @@ class DocumentConnectionError(CloudRiftError):
     """Raised when a document database connection cannot be established."""
 
 
+class DocumentVersionConflictError(CloudRiftError):
+    """Raised by ``cloudrift.document.stamping`` when a version-checked update
+    finds the document at a different version than the caller read: another
+    write landed in between, and applying this one would silently erase it."""
+
+
 # Cache exceptions
 class CacheError(CloudRiftError):
     """Base exception for cache operations."""

@@ -22,6 +22,7 @@ def connect_connection_string(
     *,
     max_pool_size: int = 100,
     min_pool_size: int = 0,
+    **client_kwargs,
 ) -> AsyncIOMotorClient:
     """Connect using a Cosmos MongoDB-API connection string from the Azure portal.
 
@@ -34,12 +35,15 @@ def connect_connection_string(
             in the connection string.
         min_pool_size: Min connection pool size. Overrides any ``minPoolSize``
             in the connection string.
+        **client_kwargs: Extra keyword arguments passed to the client, e.g.
+            ``tz_aware=True``.
     """
     try:
         return AsyncIOMotorClient(
             connection_string,
             maxPoolSize=max_pool_size,
             minPoolSize=min_pool_size,
+            **client_kwargs,
         )
     except Exception as e:
         raise DocumentConnectionError(f"Failed to connect to Cosmos DB: {e}") from e
@@ -53,6 +57,7 @@ def connect_account_key(
     app_name: str | None = None,
     max_pool_size: int = 100,
     min_pool_size: int = 0,
+    **client_kwargs,
 ) -> AsyncIOMotorClient:
     """Build a Cosmos MongoDB-API URI from the account name and key.
 
@@ -65,6 +70,8 @@ def connect_account_key(
             telemetry and routing). Defaults to ``@<account>@``.
         max_pool_size: Max connection pool size.
         min_pool_size: Min connection pool size.
+        **client_kwargs: Extra keyword arguments passed to the client, e.g.
+            ``tz_aware=True``.
     """
     user = quote_plus(account)
     pwd = quote_plus(account_key)
@@ -83,6 +90,7 @@ def connect_account_key(
             uri,
             maxPoolSize=max_pool_size,
             minPoolSize=min_pool_size,
+            **client_kwargs,
         )
     except Exception as e:
         raise DocumentConnectionError(f"Failed to connect to Cosmos DB: {e}") from e
