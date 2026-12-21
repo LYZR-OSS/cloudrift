@@ -23,7 +23,7 @@ Tests run against in-process mocks (`fakeredis`, `moto`/`ThreadedMotoServer`, an
 
 GCP has no moto equivalent, so those backends are tested against mocked SDK clients (the `tests/test_messaging_azure.py` pattern), with two exceptions worth keeping: Memorystore runs on `fakeredis` like every other Redis backend, and Firestore URIs are validated by parsing them with pymongo's own `uri_parser` — the component that would actually reject them at connect time. Because no GCP test may touch the network, a test that constructs a backend without patching the credential build will try real ADC and fail in CI; patch `cloudrift.core.gcp_credentials.build_credentials` or inject the client directly.
 
-CI: pushes to `develop` test + publish to TestPyPI; pushes to `main` test + publish to PyPI (`.github/workflows/`).
+CI (`.github/workflows/`): pushes and PRs to `main` only run the tests (`ci.yml`); pushes to `develop` test and publish to TestPyPI (`develop.yml`). **Only a pushed `v*` tag publishes to PyPI** (`release.yml`): it tests, fails unless the tag matches `version` in `pyproject.toml`, publishes, and creates the GitHub Release. Merging to `main` publishes nothing, so bump the version once per release, not once per PR: several merged PRs ship together under one tag.
 
 ## Architecture
 
