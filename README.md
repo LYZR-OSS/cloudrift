@@ -511,6 +511,36 @@ cache = get_cache("memorystore", "from_iam_auth", host="10.0.0.3")  # OAuth toke
 > `ssl_ca_certs` rather than treating it as optional. `from_iam_auth` needs
 > `roles/redis.dbConnectionUser`.
 
+**Redis Cluster.** Every Redis factory takes `cluster=True` for a server that
+speaks the cluster protocol: Azure Managed Redis with the OSS clustering policy,
+ElastiCache with cluster mode enabled (its `clustercfg` endpoint), Memorystore for
+Redis Cluster, or a self-hosted cluster. Leave it off for anything with one
+endpoint, including managed Redis that shards behind a proxy (Azure Managed Redis
+with the Enterprise or non-clustered policy, ElastiCache with cluster mode
+disabled). Auth, TLS and the connection-resilience defaults are the same either way.
+
+```python
+cache = get_cache("azure_redis", "from_managed_identity",
+                  host="my-cache.westeurope.redis.azure.net", port=10000,
+                  username="<object id>", cluster=True)
+cache = get_cache("elasticache", "from_iam_auth",
+                  host="clustercfg.my-cluster.xxxx.use1.cache.amazonaws.com",
+                  username="lyzr-app", region="us-east-1", cluster=True)
+```
+
+On a cluster, keys are spread over slots, so:
+
+- `mget` / `mset` / `delete` work across slots, one command per slot (not atomic
+  across slots); `keys` and `scan` cover every primary.
+- `sinter` and `pipeline` stay atomic, so their keys must share a slot: give
+  them one hash tag, e.g. `{user:42}:groups` and `{user:42}:roles`. Keys in
+  different slots raise `CacheError`. Cluster `pipeline` needs redis-py 6.2 or
+  later and raises `NotImplementedError` on older releases.
+- Only database 0 exists; another `db` is refused.
+
+A plain client pointed at a cluster raises `CacheError` naming `cluster=True`.
+Celery's Redis broker cannot use a cluster at all (see `cache_broker_url`).
+
 **Operations** — KV, hash, list, counters:
 
 ```python
@@ -528,6 +558,36 @@ count = await cache.incr("hits:home")
 ok = await cache.ping()
 await cache.close()
 ```
+
+### Read-through caching with safe invalidation
+
+`cloudrift.cache.loader.CachedLoader` caches one read path (agent by id, API key
+to org, ...) on any cache backend. Deleting a cached key after a write leaves a
+window where a reader that loaded the old value just before the write stores it
+just after, and it is served until the TTL expires. `CachedLoader` stamps each
+value with a per-key and per-namespace generation token and serves it only while
+those are current; `invalidate` replaces the token, so a late stale store is
+never served.
+
+```python
+from bson import json_util
+from cloudrift.cache.loader import CachedLoader
+
+agents = CachedLoader(cache, "agent", ttl=300,
+                      encode=json_util.dumps, decode=json_util.loads)
+
+agent = await agents.get_or_load(agent_id, lambda: db.agents.find_one({"_id": agent_id}))
+
+await db.agents.update_one({"_id": agent_id}, {"$set": changes})
+await agents.invalidate(agent_id)        # after the write; invalidate_all() for the namespace
+```
+
+A hit is one `MGET` (on a cluster, one read per slot; the reads don't need to be
+atomic, because a reader that starts after `invalidate` sees the new token on
+every one of them). Concurrent misses for a key in one process share a single
+load, and every caller gets its own copy. `None` is not cached unless
+`cache_none=True`. If the cache is unreachable, reads fall through to the loader
+and `invalidate` logs and returns `False` instead of failing the write.
 
 ---
 

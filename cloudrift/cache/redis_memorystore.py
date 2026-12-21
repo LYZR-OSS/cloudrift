@@ -1,7 +1,12 @@
 import redis.asyncio as aioredis
 from redis.credentials import CredentialProvider
 
-from cloudrift.cache.base import CacheBackend, _RedisMixin, resilient_client_kwargs
+from cloudrift.cache.base import (
+    CacheBackend,
+    _RedisMixin,
+    redis_client,
+    resilient_client_kwargs,
+)
 from cloudrift.core.exceptions import CacheConnectionError
 
 
@@ -20,7 +25,7 @@ class GCPMemorystoreBackend(_RedisMixin, CacheBackend):
     TLS with IAM auth, which :meth:`from_iam_auth` reflects.
     """
 
-    def __init__(self, client: aioredis.Redis) -> None:
+    def __init__(self, client: aioredis.Redis | aioredis.RedisCluster) -> None:
         self._client = client
 
     # ------------------------------------------------------------------
@@ -37,6 +42,7 @@ class GCPMemorystoreBackend(_RedisMixin, CacheBackend):
         ssl: bool = False,
         ssl_ca_certs: str | None = None,
         decode_responses: bool = False,
+        cluster: bool = False,
         **client_kwargs,
     ) -> "GCPMemorystoreBackend":
         """Connect using the Memorystore AUTH string (shared secret).
@@ -55,11 +61,15 @@ class GCPMemorystoreBackend(_RedisMixin, CacheBackend):
                 the system trust store, so TLS without this fails verification —
                 use :meth:`from_server_ca_cert`, which requires it.
             decode_responses: When ``True``, reads return ``str`` instead of ``bytes``.
+            cluster: ``True`` for Memorystore for Redis Cluster. It builds a cluster-aware client;
+                see :func:`cloudrift.cache.base.redis_client`. Leave ``False``
+                for one endpoint, even if the provider shards behind it.
             **client_kwargs: Overrides for the connection-resilience defaults
                 documented on ``resilient_client_kwargs``.
         """
         try:
-            client = aioredis.Redis(
+            client = redis_client(
+                cluster=cluster,
                 host=host,
                 port=port,
                 password=auth_string,
@@ -81,6 +91,7 @@ class GCPMemorystoreBackend(_RedisMixin, CacheBackend):
         auth_string: str | None = None,
         db: int = 0,
         decode_responses: bool = False,
+        cluster: bool = False,
         **client_kwargs,
     ) -> "GCPMemorystoreBackend":
         """Connect with in-transit encryption, verifying the per-instance server CA.
@@ -96,11 +107,15 @@ class GCPMemorystoreBackend(_RedisMixin, CacheBackend):
             auth_string: Optional AUTH string, if the instance also has AUTH enabled.
             db: Database index (default 0).
             decode_responses: When ``True``, reads return ``str`` instead of ``bytes``.
+            cluster: ``True`` for Memorystore for Redis Cluster. It builds a cluster-aware client;
+                see :func:`cloudrift.cache.base.redis_client`. Leave ``False``
+                for one endpoint, even if the provider shards behind it.
             **client_kwargs: Overrides for the connection-resilience defaults
                 documented on ``resilient_client_kwargs``.
         """
         try:
-            client = aioredis.Redis(
+            client = redis_client(
+                cluster=cluster,
                 host=host,
                 port=port,
                 password=auth_string,
@@ -128,6 +143,7 @@ class GCPMemorystoreBackend(_RedisMixin, CacheBackend):
         service_account_info: dict | None = None,
         prefer_metadata: bool = False,
         decode_responses: bool = False,
+        cluster: bool = False,
         **client_kwargs,
     ) -> "GCPMemorystoreBackend":
         """Connect using IAM authentication (Memorystore for Redis Cluster / Valkey).
@@ -154,6 +170,9 @@ class GCPMemorystoreBackend(_RedisMixin, CacheBackend):
             prefer_metadata: Read the attached service account straight from the
                 metadata server — see :mod:`cloudrift.core.gcp_credentials`.
             decode_responses: When ``True``, reads return ``str`` instead of ``bytes``.
+            cluster: ``True`` for Memorystore for Redis Cluster. It builds a cluster-aware client;
+                see :func:`cloudrift.cache.base.redis_client`. Leave ``False``
+                for one endpoint, even if the provider shards behind it.
             **client_kwargs: Overrides for the connection-resilience defaults
                 documented on ``resilient_client_kwargs``.
         """
@@ -166,7 +185,8 @@ class GCPMemorystoreBackend(_RedisMixin, CacheBackend):
                 prefer_metadata=prefer_metadata,
             )
             provider = _GCPIAMCredentialProvider(credentials, username)
-            client = aioredis.Redis(
+            client = redis_client(
+                cluster=cluster,
                 host=host,
                 port=port,
                 db=db,

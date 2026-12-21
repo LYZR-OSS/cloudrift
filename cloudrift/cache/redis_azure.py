@@ -1,7 +1,12 @@
 import redis.asyncio as aioredis
 from redis.credentials import CredentialProvider
 
-from cloudrift.cache.base import CacheBackend, _RedisMixin, resilient_client_kwargs
+from cloudrift.cache.base import (
+    CacheBackend,
+    _RedisMixin,
+    redis_client,
+    resilient_client_kwargs,
+)
 from cloudrift.core.exceptions import CacheConnectionError
 
 
@@ -14,7 +19,7 @@ class AzureRedisCacheBackend(_RedisMixin, CacheBackend):
     - ``from_service_principal`` — Azure AD service principal via Entra ID token auth
     """
 
-    def __init__(self, client: aioredis.Redis) -> None:
+    def __init__(self, client: aioredis.Redis | aioredis.RedisCluster) -> None:
         self._client = client
 
     # ------------------------------------------------------------------
@@ -32,6 +37,7 @@ class AzureRedisCacheBackend(_RedisMixin, CacheBackend):
         username: str | None = None,
         ssl_cert_reqs: str = "required",
         decode_responses: bool = False,
+        cluster: bool = False,
         **client_kwargs,
     ) -> "AzureRedisCacheBackend":
         """Authenticate with an Azure Redis access key.
@@ -60,11 +66,16 @@ class AzureRedisCacheBackend(_RedisMixin, CacheBackend):
                 ``"optional"``, or ``"none"``. Do not pass ``None`` — redis-py
                 resolves that to ``CERT_NONE``, silently disabling verification.
             decode_responses: When ``True``, reads return ``str`` instead of ``bytes``.
+            cluster: ``True`` for Azure Managed Redis with the OSS clustering policy, or
+                clustered Azure Cache for Redis Premium. It builds a cluster-aware client;
+                see :func:`cloudrift.cache.base.redis_client`. Leave ``False``
+                for one endpoint, even if the provider shards behind it.
             **client_kwargs: Overrides for the connection-resilience defaults
                 documented on ``resilient_client_kwargs``.
         """
         try:
-            client = aioredis.Redis(
+            client = redis_client(
+                cluster=cluster,
                 host=host,
                 port=port,
                 password=access_key,
@@ -91,6 +102,7 @@ class AzureRedisCacheBackend(_RedisMixin, CacheBackend):
         client_id: str | None = None,
         decode_responses: bool = False,
         credential_options: dict | None = None,
+        cluster: bool = False,
         **client_kwargs,
     ) -> "AzureRedisCacheBackend":
         """Authenticate via Azure AD (Entra ID token auth).
@@ -109,6 +121,10 @@ class AzureRedisCacheBackend(_RedisMixin, CacheBackend):
                        Omit to use the system-assigned identity.
             credential_options: Forwarded to ``DefaultAzureCredential`` — see
                        :mod:`cloudrift.core.azure_credentials`.
+            cluster: ``True`` for Azure Managed Redis with the OSS clustering policy, or
+                clustered Azure Cache for Redis Premium. It builds a cluster-aware client;
+                see :func:`cloudrift.cache.base.redis_client`. Leave ``False``
+                for one endpoint, even if the provider shards behind it.
             **client_kwargs: Overrides for the connection-resilience defaults
                 documented on ``resilient_client_kwargs``.
         """
@@ -117,7 +133,8 @@ class AzureRedisCacheBackend(_RedisMixin, CacheBackend):
 
             credential = build_credential(client_id, **(credential_options or {}))
             provider = _AzureEntraCredentialProvider(credential, username)
-            client = aioredis.Redis(
+            client = redis_client(
+                cluster=cluster,
                 host=host,
                 port=port,
                 db=db,
@@ -145,6 +162,7 @@ class AzureRedisCacheBackend(_RedisMixin, CacheBackend):
         db: int = 0,
         ssl: bool = True,
         decode_responses: bool = False,
+        cluster: bool = False,
         **client_kwargs,
     ) -> "AzureRedisCacheBackend":
         """Authenticate via Azure AD service principal (Entra ID token auth).
@@ -161,6 +179,10 @@ class AzureRedisCacheBackend(_RedisMixin, CacheBackend):
             port: Redis SSL port (default 6380).
             db: Database index (default 0).
             ssl: Enable TLS (default ``True``).
+            cluster: ``True`` for Azure Managed Redis with the OSS clustering policy, or
+                clustered Azure Cache for Redis Premium. It builds a cluster-aware client;
+                see :func:`cloudrift.cache.base.redis_client`. Leave ``False``
+                for one endpoint, even if the provider shards behind it.
             **client_kwargs: Overrides for the connection-resilience defaults
                 documented on ``resilient_client_kwargs``.
         """
@@ -170,7 +192,8 @@ class AzureRedisCacheBackend(_RedisMixin, CacheBackend):
                 tenant_id=tenant_id, client_id=client_id, client_secret=client_secret
             )
             provider = _AzureEntraCredentialProvider(credential, username)
-            client = aioredis.Redis(
+            client = redis_client(
+                cluster=cluster,
                 host=host,
                 port=port,
                 db=db,
