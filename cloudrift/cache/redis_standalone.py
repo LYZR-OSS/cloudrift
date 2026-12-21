@@ -1,6 +1,12 @@
 import redis.asyncio as aioredis
 
-from cloudrift.cache.base import CacheBackend, _RedisMixin, resilient_client_kwargs
+from cloudrift.cache.base import (
+    CacheBackend,
+    _RedisMixin,
+    redis_client,
+    redis_client_from_url,
+    resilient_client_kwargs,
+)
 from cloudrift.core.exceptions import CacheConnectionError
 
 
@@ -13,7 +19,7 @@ class StandaloneRedisBackend(_RedisMixin, CacheBackend):
     - ``from_tls_cert``    — mTLS with client certificate and key files
     """
 
-    def __init__(self, client: aioredis.Redis) -> None:
+    def __init__(self, client: aioredis.Redis | aioredis.RedisCluster) -> None:
         self._client = client
 
     # ------------------------------------------------------------------
@@ -26,6 +32,7 @@ class StandaloneRedisBackend(_RedisMixin, CacheBackend):
         url: str,
         ssl_ca_certs: str | None = None,
         decode_responses: bool = False,
+        cluster: bool = False,
         **client_kwargs,
     ) -> "StandaloneRedisBackend":
         """Connect using a Redis URL.
@@ -37,6 +44,9 @@ class StandaloneRedisBackend(_RedisMixin, CacheBackend):
             decode_responses: When ``True``, read operations return ``str`` instead
                 of ``bytes`` (mirrors redis-py's ``decode_responses``). Default
                 ``False`` keeps the cache-backend contract of returning ``bytes``.
+            cluster: ``True`` for a self-hosted Redis Cluster. It builds a cluster-aware client;
+                see :func:`cloudrift.cache.base.redis_client`. Leave ``False``
+                for one endpoint, even if the provider shards behind it.
             **client_kwargs: Overrides for the connection-resilience defaults
                 documented on ``resilient_client_kwargs``.
         """
@@ -46,7 +56,7 @@ class StandaloneRedisBackend(_RedisMixin, CacheBackend):
             )
             if ssl_ca_certs:
                 kwargs["ssl_ca_certs"] = ssl_ca_certs
-            return cls(aioredis.from_url(url, **kwargs))
+            return cls(redis_client_from_url(url, cluster=cluster, **kwargs))
         except Exception as e:
             raise CacheConnectionError(f"Failed to connect to Redis: {e}") from e
 
@@ -62,6 +72,7 @@ class StandaloneRedisBackend(_RedisMixin, CacheBackend):
         ssl_cert_reqs: str = "required",
         ssl_ca_certs: str | None = None,
         decode_responses: bool = False,
+        cluster: bool = False,
         **client_kwargs,
     ) -> "StandaloneRedisBackend":
         """Connect using explicit host, port, and optional credentials.
@@ -84,11 +95,15 @@ class StandaloneRedisBackend(_RedisMixin, CacheBackend):
             ssl_ca_certs: Optional path to the CA certificate bundle (PEM).
             decode_responses: When ``True``, read operations return ``str`` instead
                 of ``bytes`` (mirrors redis-py's ``decode_responses``).
+            cluster: ``True`` for a self-hosted Redis Cluster. It builds a cluster-aware client;
+                see :func:`cloudrift.cache.base.redis_client`. Leave ``False``
+                for one endpoint, even if the provider shards behind it.
             **client_kwargs: Overrides for the connection-resilience defaults
                 documented on ``resilient_client_kwargs``.
         """
         try:
-            client = aioredis.Redis(
+            client = redis_client(
+                cluster=cluster,
                 host=host,
                 port=port,
                 password=password,
@@ -117,6 +132,7 @@ class StandaloneRedisBackend(_RedisMixin, CacheBackend):
         ssl_keyfile: str | None = None,
         ssl_ca_certs: str | None = None,
         decode_responses: bool = False,
+        cluster: bool = False,
         **client_kwargs,
     ) -> "StandaloneRedisBackend":
         """Connect using mutual TLS (mTLS) with client certificate and key files.
@@ -132,11 +148,15 @@ class StandaloneRedisBackend(_RedisMixin, CacheBackend):
             ssl_ca_certs: Path to the CA certificate bundle (PEM) for server verification.
             decode_responses: When ``True``, read operations return ``str`` instead
                 of ``bytes`` (mirrors redis-py's ``decode_responses``).
+            cluster: ``True`` for a self-hosted Redis Cluster. It builds a cluster-aware client;
+                see :func:`cloudrift.cache.base.redis_client`. Leave ``False``
+                for one endpoint, even if the provider shards behind it.
             **client_kwargs: Overrides for the connection-resilience defaults
                 documented on ``resilient_client_kwargs``.
         """
         try:
-            client = aioredis.Redis(
+            client = redis_client(
+                cluster=cluster,
                 host=host,
                 port=port,
                 password=password,

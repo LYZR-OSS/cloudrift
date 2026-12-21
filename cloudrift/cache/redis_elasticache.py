@@ -1,7 +1,12 @@
 import redis.asyncio as aioredis
 from redis.credentials import CredentialProvider
 
-from cloudrift.cache.base import CacheBackend, _RedisMixin, resilient_client_kwargs
+from cloudrift.cache.base import (
+    CacheBackend,
+    _RedisMixin,
+    redis_client,
+    resilient_client_kwargs,
+)
 from cloudrift.core.exceptions import CacheConnectionError
 
 
@@ -14,7 +19,7 @@ class AWSElastiCacheBackend(_RedisMixin, CacheBackend):
     - ``from_tls_cert``   — mTLS with client certificate and key files
     """
 
-    def __init__(self, client: aioredis.Redis) -> None:
+    def __init__(self, client: aioredis.Redis | aioredis.RedisCluster) -> None:
         self._client = client
 
     # ------------------------------------------------------------------
@@ -31,6 +36,7 @@ class AWSElastiCacheBackend(_RedisMixin, CacheBackend):
         ssl: bool = True,
         ssl_ca_certs: str | None = None,
         decode_responses: bool = False,
+        cluster: bool = False,
         **client_kwargs,
     ) -> "AWSElastiCacheBackend":
         """Connect using an ElastiCache AUTH token (shared secret).
@@ -46,11 +52,16 @@ class AWSElastiCacheBackend(_RedisMixin, CacheBackend):
             ssl: Enable TLS in-transit encryption (default ``True``).
             ssl_ca_certs: Optional path to the CA bundle (PEM) for server verification.
             decode_responses: When ``True``, reads return ``str`` instead of ``bytes``.
+            cluster: ``True`` for ElastiCache with cluster mode enabled (connect to its
+                ``clustercfg`` configuration endpoint). It builds a cluster-aware client;
+                see :func:`cloudrift.cache.base.redis_client`. Leave ``False``
+                for one endpoint, even if the provider shards behind it.
             **client_kwargs: Overrides for the connection-resilience defaults
                 documented on ``resilient_client_kwargs``.
         """
         try:
-            client = aioredis.Redis(
+            client = redis_client(
+                cluster=cluster,
                 host=host,
                 port=port,
                 password=auth_token,
@@ -80,6 +91,7 @@ class AWSElastiCacheBackend(_RedisMixin, CacheBackend):
         aws_session_token: str | None = None,
         profile_name: str | None = None,
         decode_responses: bool = False,
+        cluster: bool = False,
         **client_kwargs,
     ) -> "AWSElastiCacheBackend":
         """Connect using IAM-based authentication (ElastiCache Redis 7+ with IAM enabled).
@@ -99,6 +111,10 @@ class AWSElastiCacheBackend(_RedisMixin, CacheBackend):
             aws_secret_access_key: Optional explicit AWS secret key.
             aws_session_token: Optional STS session token.
             profile_name: Optional named AWS credentials profile.
+            cluster: ``True`` for ElastiCache with cluster mode enabled (connect to its
+                ``clustercfg`` configuration endpoint). It builds a cluster-aware client;
+                see :func:`cloudrift.cache.base.redis_client`. Leave ``False``
+                for one endpoint, even if the provider shards behind it.
             **client_kwargs: Overrides for the connection-resilience defaults
                 documented on ``resilient_client_kwargs``.
         """
@@ -113,7 +129,8 @@ class AWSElastiCacheBackend(_RedisMixin, CacheBackend):
                 aws_session_token=aws_session_token,
                 profile_name=profile_name,
             )
-            client = aioredis.Redis(
+            client = redis_client(
+                cluster=cluster,
                 host=host,
                 port=port,
                 db=db,
@@ -139,6 +156,7 @@ class AWSElastiCacheBackend(_RedisMixin, CacheBackend):
         ssl_keyfile: str | None = None,
         ssl_ca_certs: str | None = None,
         decode_responses: bool = False,
+        cluster: bool = False,
         **client_kwargs,
     ) -> "AWSElastiCacheBackend":
         """Connect using mutual TLS (mTLS) with a client certificate and key.
@@ -152,11 +170,16 @@ class AWSElastiCacheBackend(_RedisMixin, CacheBackend):
             ssl_keyfile: Path to the client private key PEM file.
             ssl_ca_certs: Path to the CA certificate bundle (PEM) for server verification.
             decode_responses: When ``True``, reads return ``str`` instead of ``bytes``.
+            cluster: ``True`` for ElastiCache with cluster mode enabled (connect to its
+                ``clustercfg`` configuration endpoint). It builds a cluster-aware client;
+                see :func:`cloudrift.cache.base.redis_client`. Leave ``False``
+                for one endpoint, even if the provider shards behind it.
             **client_kwargs: Overrides for the connection-resilience defaults
                 documented on ``resilient_client_kwargs``.
         """
         try:
-            client = aioredis.Redis(
+            client = redis_client(
+                cluster=cluster,
                 host=host,
                 port=port,
                 password=auth_token,

@@ -43,6 +43,16 @@ def cache_broker_url(
         the CA cannot be expressed in the URL either, so a consumer verifying
         the per-instance CA needs its own TLS configuration.
 
+        Celery's Redis transport (kombu) cannot use a Redis Cluster: it reads
+        several queues with one blocking ``BRPOP``, keeps acknowledgements in
+        ``MULTI``/``EXEC`` transactions and uses pub/sub, all through a client
+        that talks to one node. Point the broker at a Redis with a single
+        endpoint: a non-clustered instance, or a managed Redis that shards
+        behind a proxy (Azure Managed Redis with the Enterprise or
+        non-clustered policy, ElastiCache with cluster mode disabled). The
+        cache backends support a cluster (``cluster=True``); the broker does
+        not.
+
         Celery's Redis transport does not forward the ``ssl_cert_reqs`` query
         parameter to redis-py; when used as a Celery broker URL the value is
         silently ignored. To enforce non-default cert verification with Celery,
