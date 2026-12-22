@@ -853,6 +853,18 @@ wheels = [
 ]
 
 [[package]]
+name = "developer-toolkit-elasticache"
+version = "1.1.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "botocore" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/36/dd/46b76b5c77a6e6201aca3086d191de17da6a6fdfdb69cd7661c323c57819/developer_toolkit_elasticache-1.1.0.tar.gz", hash = "sha256:a09c18da91b132adfc53bbae93bd117d6004afdf885b0dc4ebd90586f591922d", size = 35179, upload-time = "2026-10-22T14:35:54.558Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/aa/cb/9d56ebeb3a2e698bedd01c6bdc5142ae85f5dcb8a1decfcc0d4d26abad8b/developer_toolkit_elasticache-1.1.0-py3-none-any.whl", hash = "sha256:605e3471c0f202fab967826f537836cd55b16fad411c4283d05277e410d46dc8", size = 21363, upload-time = "2026-10-22T14:35:53.283Z" },
+]
+
+[[package]]
 name = "dnspython"
 version = "2.8.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1611,7 +1623,7 @@ wheels = [
 
 [[package]]
 name = "lyzr-cloudrift"
-version = "0.6.1"
+version = "0.6.2"
 source = { editable = "." }
 
 [package.optional-dependencies]
@@ -1630,6 +1642,7 @@ all = [
     { name = "azure-storage-blob" },
     { name = "cryptography" },
     { name = "databricks-sql-connector" },
+    { name = "developer-toolkit-elasticache" },
     { name = "e2b" },
     { name = "gcloud-aio-storage" },
     { name = "google-auth" },
@@ -1648,6 +1661,7 @@ all = [
 aws = [
     { name = "aiobotocore" },
     { name = "aiohttp" },
+    { name = "developer-toolkit-elasticache" },
     { name = "motor" },
     { name = "pymongo", extra = ["aws"] },
     { name = "redis", extra = ["hiredis"] },
@@ -1678,6 +1692,7 @@ dev = [
     { name = "azure-servicebus" },
     { name = "azure-storage-blob" },
     { name = "cryptography" },
+    { name = "developer-toolkit-elasticache" },
     { name = "e2b" },
     { name = "fakeredis" },
     { name = "gcloud-aio-storage" },
@@ -1814,6 +1829,9 @@ requires-dist = [
     { name = "databricks-sql-connector", marker = "extra == 'all'", specifier = ">=3.0" },
     { name = "databricks-sql-connector", marker = "extra == 'sql'", specifier = ">=3.0" },
     { name = "databricks-sql-connector", marker = "extra == 'sql-databricks'", specifier = ">=3.0" },
+    { name = "developer-toolkit-elasticache", marker = "extra == 'all'", specifier = ">=1.1.0" },
+    { name = "developer-toolkit-elasticache", marker = "extra == 'aws'", specifier = ">=1.1.0" },
+    { name = "developer-toolkit-elasticache", marker = "extra == 'dev'", specifier = ">=1.1.0" },
     { name = "e2b", marker = "extra == 'all'", specifier = ">=2.51.0" },
     { name = "e2b", marker = "extra == 'dev'", specifier = ">=2.51.0" },
     { name = "e2b", marker = "extra == 'sandbox-e2b'", specifier = ">=2.51.0" },
