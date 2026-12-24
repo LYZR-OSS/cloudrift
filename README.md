@@ -487,7 +487,8 @@ cache = get_cache("redis", "from_credentials",
 cache = get_cache("elasticache", "from_auth_token",
                   host="my-cluster.cache.amazonaws.com", auth_token="...")
 cache = get_cache("elasticache", "from_iam_auth",
-                  host="my-cluster.cache.amazonaws.com",
+                  host="master.my-cluster.abc123.use1.cache.amazonaws.com",
+                  cache_name="my-cluster",
                   username="lyzr-app", region="us-east-1")  # SigV4 + auto-refresh
 
 # Azure Cache for Redis
@@ -510,6 +511,13 @@ cache = get_cache("memorystore", "from_iam_auth", host="10.0.0.3")  # OAuth toke
 > not in the system trust store, which is why `from_server_ca_cert` *requires*
 > `ssl_ca_certs` rather than treating it as optional. `from_iam_auth` needs
 > `roles/redis.dbConnectionUser`.
+
+> **ElastiCache IAM auth** needs Valkey 7.2+ or Redis OSS 7.0+, TLS, and
+> `elasticache:Connect` on both the cache and the ElastiCache user. Tokens are signed for
+> `cache_name`, which is required: the **replication group ID**, not the endpoint. For a
+> serverless cache, pass its name and `serverless=True`. Serverless runs in cluster mode
+> and this client does not, so commands and pipelines spanning several keys can fail with
+> `CROSSSLOT`.
 
 **Operations** — KV, hash, list, counters:
 

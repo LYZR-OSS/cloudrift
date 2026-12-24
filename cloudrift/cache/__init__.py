@@ -94,7 +94,8 @@ def get_cache(provider: str, auth_method: str, **kwargs) -> CacheBackend:
         get_cache("redis", "from_credentials", host="localhost", port=6379)
         get_cache("redis", "from_url", url="rediss://user:pass@host:6380/0")
         get_cache("elasticache", "from_auth_token", host="...", auth_token="...")
-        get_cache("elasticache", "from_iam_auth", host="...", username="...", region="us-east-1")
+        get_cache("elasticache", "from_iam_auth", host="...", username="...", region="us-east-1",
+                  cache_name="...")
         get_cache("azure_redis", "from_access_key", host="...", access_key="...")
         get_cache("azure_redis", "from_managed_identity", host="...", username="...")
         get_cache("memorystore", "from_auth_string", host="10.0.0.3", auth_string="...")
