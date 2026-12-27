@@ -111,7 +111,8 @@ class IdentityError(CloudRiftError):
 
 class IdentityNotConfiguredError(IdentityError):
     """Raised when a token is validated without the values needed to do it
-    safely (no accepted audiences, or no required roles)."""
+    safely (no accepted audiences, or no required roles), or with required
+    roles for a provider whose tokens carry none."""
 
 
 class TokenVerificationError(IdentityError):

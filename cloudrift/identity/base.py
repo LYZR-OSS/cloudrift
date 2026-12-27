@@ -55,12 +55,15 @@ class _WorkloadTokenFields:
     """The fields every provider's token is normalized to.
 
     ``principal_id`` is the durable id of the workload -- Entra's ``oid``,
-    GCP's ``sub``, the role session for AWS -- and is what an application
-    should key its own registration on. ``client_id`` is the application id
-    where the provider distinguishes the two, and is None where it does not.
-    ``version`` is the provider's token format (Entra: ``1.0`` / ``2.0``),
-    kept for logging. ``claims`` holds the raw claims, also for logging; it
-    takes no part in equality or hashing, since a dict is unhashable.
+    GCP's ``sub``, the service account ``sub`` for EKS -- and is what an
+    application should key its own registration on, together with whatever
+    scopes it (Entra: ``tenant_id``; EKS: ``issuer``). ``client_id`` is the
+    application id where the provider distinguishes the two, and is None where
+    it does not. ``version`` is the provider's token format (Entra: ``1.0`` /
+    ``2.0``), kept for logging. ``claims`` holds the raw claims, also for
+    logging; it takes no part in equality or hashing, since a dict is
+    unhashable. ``roles_supported`` is False for a provider whose tokens carry
+    no roles at all (EKS), which changes what ``validate`` asks for.
     """
 
     provider: str
@@ -72,6 +75,8 @@ class _WorkloadTokenFields:
     audiences: frozenset[str] = frozenset()
     roles: frozenset[str] = frozenset()
     claims: dict[str, Any] = field(default_factory=dict, repr=False, compare=False, hash=False)
+    # Last, so every earlier field keeps its position.
+    roles_supported: bool = True
 
 
 @dataclass(frozen=True)
@@ -105,13 +110,21 @@ class DecodedWorkloadToken(_WorkloadTokenFields):
         check would accept tokens minted for other applications, so leaving one
         out is a configuration error rather than a pass.
 
+        The one exception is a provider whose tokens carry no roles at all
+        (``roles_supported`` is False, e.g. EKS). There is no role check to
+        skip, so ``required_roles`` must be passed empty, and a non-empty one
+        is the configuration error: no token could ever satisfy it. The
+        argument stays required either way, so the caller states it.
+
         Args:
             audiences: the audiences this relying party answers for; the token
                 must carry at least one of them.
             required_roles: roles the token must carry, all of them.
 
         Raises:
-            IdentityNotConfiguredError: ``audiences`` or ``required_roles`` is empty.
+            IdentityNotConfiguredError: ``audiences`` is empty, or
+                ``required_roles`` is empty for a provider that has roles or
+                non-empty for one that has none.
             TypeError: either argument is a bare string or holds a non-string.
             TokenVerificationError: the token was issued for another audience.
             MissingRoleError: the token lacks a required role.
@@ -120,8 +133,12 @@ class DecodedWorkloadToken(_WorkloadTokenFields):
         required = normalize_audiences(required_roles)
         if not accepted:
             raise IdentityNotConfiguredError("validate() needs at least one accepted audience")
-        if not required:
+        if self.roles_supported and not required:
             raise IdentityNotConfiguredError("validate() needs at least one required role")
+        if required and not self.roles_supported:
+            raise IdentityNotConfiguredError(
+                f"{self.provider} tokens carry no roles; pass required_roles=[]"
+            )
 
         if not self.audiences & accepted:
             logger.warning(

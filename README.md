@@ -17,7 +17,7 @@ Cloud-agnostic abstraction for **storage**, **messaging**, **document databases*
 | Crypto (KMS) | KMS | Key Vault keys | Cloud KMS | — |
 | Pub/Sub | SNS | Event Grid | Pub/Sub | — |
 | Email | SES | Communication Services | — (see note) | SMTP |
-| Workload identity | — (see note) | Entra (managed identity / workload identity federation) | — (see note) | — |
+| Workload identity | EKS (service account tokens) | Entra (managed identity / workload identity federation) | — (see note) | — |
 | Sandbox | Lambda MicroVMs | Container Apps dynamic sessions | — | E2B |
 
 > **GCP email:** Google Cloud has no transactional email service (no SES/ACS
@@ -25,10 +25,9 @@ Cloud-agnostic abstraction for **storage**, **messaging**, **document databases*
 > provider pointed at SendGrid, Mailgun, or Postmark. That is the intended path,
 > not a missing feature.
 
-> **Workload identity on AWS/GCP:** EKS (IRSA) and GKE Workload Identity issue
-> OIDC tokens of the same shape, and `OIDCWorkloadVerifier` is provider-neutral
-> precisely so they drop in. They are simply not implemented yet — an honest
-> gap, not a design limit. Add a provider module and a factory branch.
+> **Workload identity on GCP:** GKE Workload Identity issues OIDC tokens of the
+> same shape as EKS and is not implemented yet. That is a gap, not a design
+> limit: add a provider module and a factory branch.
 
 ---
 
@@ -983,6 +982,8 @@ directly, as tests do — so never build one from untrusted input. Its `claims`
 are for logging and take no part in equality or hashing.
 `validate` refuses to run with no audiences or no roles
 (`IdentityNotConfiguredError`), so neither check can be left out by accident.
+The one exception is a provider whose tokens carry no roles at all (EKS,
+below), where there is no role check to leave out.
 
 The verifier is **not pinned to a tenant**. A token's tenant is its own signed
 `tid` claim, and its issuer must be that same tenant's issuer, so the tenant
@@ -1005,13 +1006,70 @@ claims-mapping policy). Entra publishes those only at
 `.../discovery/v2.0/keys?appid=<client id>`, not in the `common` key set, so
 such tokens are rejected as signed by an unknown key.
 
+**Amazon EKS.** A pod proves itself with a Kubernetes service account token,
+the OIDC JWT that IAM roles for service accounts (IRSA) is built on. Each
+cluster is its own issuer with its own signing keys, so a verifier is **pinned
+to one cluster**:
+
+```python
+# aws eks describe-cluster --name my-cluster --query cluster.identity.oidc.issuer
+verifier = get_workload_verifier(
+    "eks", issuer="https://oidc.eks.us-east-1.amazonaws.com/id/EXAMPLED539D4633E53DE1B71EXAMPLE"
+)
+
+decoded = await verifier.decode(bearer_token)
+decoded.principal_id   # "system:serviceaccount:<namespace>:<name>"
+decoded.issuer         # the cluster
+decoded.roles          # always empty: these tokens carry no roles
+
+# No roles exist to require, so the list is passed empty. It is still required.
+principal = decoded.validate(audiences=["https://agents.example.com"], required_roles=[])
+```
+
+The workload mounts a token minted for your audience and sends that:
+
+```yaml
+volumes:
+  - name: agents-token
+    projected:
+      sources:
+        - serviceAccountToken:
+            audience: https://agents.example.com
+            expirationSeconds: 600
+            path: token
+```
+
+Three things differ from Entra:
+
+- **The issuer is the trust decision.** Anyone can create a cluster and mint
+  signed tokens for it, and every cluster has a
+  `system:serviceaccount:default:default`. Register `(issuer, principal_id)`
+  and hold one verifier per registered issuer. The issuer must be EKS-hosted
+  (`https://oidc.eks.<region>.amazonaws.com/id/<id>`), which also keeps a
+  customer-supplied issuer from becoming an arbitrary URL your service fetches.
+- **There is nothing like a role.** Whoever can create a pod in the cluster can
+  mint a token for any audience, so nothing in the token says the workload was
+  granted access to you. Authorization is entirely your registration match.
+  `validate` takes `required_roles=[]` here and refuses a non-empty list.
+- **The pod's AWS credential is refused.** A token with the audience
+  `sts.amazonaws.com` (IRSA) or `pods.eks.amazonaws.com` (EKS Pod Identity) is
+  what the pod exchanges for its IAM role, so it must never be sent to another
+  service. `decode` rejects it whatever audiences you accept.
+
+Not checked, because it cannot be done offline: whether the pod a token is
+bound to still exists, so keep `expirationSeconds` short. Not supported:
+clusters that are not EKS-hosted (EKS Anywhere, self-managed IRSA). If the
+issuer host does not resolve from your VPC (an EKS API interface endpoint with
+private DNS hides it until an `oidc-eks` endpoint is added), `decode` raises
+`IdentityProviderUnavailableError`.
+
 The errors are kept distinct so a service can answer correctly:
 
 | Exception | Meaning | Typical HTTP |
 |---|---|---|
 | `TokenVerificationError` | bad, expired, or non-conforming token, or another audience | 401 |
 | `MissingRoleError` (a `TokenVerificationError`) | a genuine token for this audience without a required role | 403 |
-| `IdentityNotConfiguredError` | `validate` was called with no audiences or no roles | 503 |
+| `IdentityNotConfiguredError` | `validate` was called with no audiences or no roles, or with roles for a provider that has none | 503 |
 | `IdentityProviderUnavailableError` | the IdP's signing keys are unreachable | 503 |
 
 The last two are separate from the first on purpose: a forged token and an IdP

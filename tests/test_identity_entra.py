@@ -351,8 +351,9 @@ async def test_validated_principal_keeps_every_decoded_field(verifier):
     decoded = await verifier.decode(_token())
     principal = _validate(decoded)
     for name in ("provider", "issuer", "principal_id", "tenant_id", "client_id",
-                 "version", "audiences", "roles", "claims"):
+                 "version", "audiences", "roles", "claims", "roles_supported"):
         assert getattr(principal, name) == getattr(decoded, name)
+    assert principal.roles_supported is True
 
 
 async def test_token_for_another_resource_is_rejected(verifier):
