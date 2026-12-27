@@ -1,0 +1,50 @@
+# Self-hosted backing services for cloudrift: no cloud account needed.
+# CI runs the live tests against this file.
+#
+# Set SELF_HOSTED_PASSWORD first; MongoDB and Redis use it. This is single-node:
+# before real use also change the keys in seaweedfs-s3.json, back up the volumes,
+# and keep these ports on a private network. ElasticMQ has no authentication.
+services:
+  elasticmq:
+    image: softwaremill/elasticmq:1.7.1
+    # The image's default user cannot write to /data, where messages are persisted.
+    user: "0:0"
+    restart: unless-stopped
+    ports: ["127.0.0.1:9324:9324"]
+    volumes:
+      - ./elasticmq.conf:/opt/elasticmq.conf:ro
+      - elasticmq-data:/data
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.59
+    command: ["server", "-dir=/data", "-s3", "-s3.port=8333", "-s3.config=/etc/seaweedfs/s3.json"]
+    restart: unless-stopped
+    ports: ["127.0.0.1:8333:8333"]
+    volumes:
+      - ./seaweedfs-s3.json:/etc/seaweedfs/s3.json:ro
+      - seaweedfs-data:/data
+
+  mongodb:
+    image: mongo:8
+    restart: unless-stopped
+    ports: ["127.0.0.1:27017:27017"]
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: cloudrift
+      # The space and symbols are deliberate: they catch URI-escaping bugs.
+      MONGO_INITDB_ROOT_PASSWORD: "${SELF_HOSTED_PASSWORD:?set a password} te+st/@"
+    volumes: ["mongodb-data:/data/db"]
+
+  redis:
+    image: redis:8-alpine
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${SELF_HOSTED_PASSWORD}"]
+    environment:
+      REDISCLI_AUTH: "${SELF_HOSTED_PASSWORD}"
+    restart: unless-stopped
+    ports: ["127.0.0.1:6379:6379"]
+    volumes: ["redis-data:/data"]
+
+volumes:
+  elasticmq-data:
+  seaweedfs-data:
+  mongodb-data:
+  redis-data:

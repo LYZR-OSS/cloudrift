@@ -8,10 +8,10 @@ Cloud-agnostic abstraction for **storage**, **messaging**, **document databases*
 
 | Category | AWS | Azure | GCP | Self-hosted |
 |---|---|---|---|---|
-| Storage | S3 | Blob Storage | Cloud Storage | — |
-| Messaging | SQS | Service Bus | Pub/Sub | — |
-| Document DB | DocumentDB | Cosmos DB (MongoDB API) | Firestore (MongoDB compatibility) | — |
-| Cache | ElastiCache | Azure Cache for Redis | Memorystore | Redis |
+| Storage | S3 | Blob Storage | Cloud Storage | Any S3-compatible store (SeaweedFS, Ceph RGW, ...) |
+| Messaging | SQS | Service Bus | Pub/Sub | ElasticMQ |
+| Document DB | DocumentDB | Cosmos DB (MongoDB API) | Firestore (MongoDB compatibility) | MongoDB |
+| Cache | ElastiCache | Azure Cache for Redis | Memorystore | Redis, Redis Sentinel |
 | Secrets | Secrets Manager | Key Vault | Secret Manager | env / file / memory |
 | SQL | RDS/Aurora IAM, Redshift | Azure SQL (Entra) | Cloud SQL / AlloyDB IAM | Postgres, MySQL, Oracle |
 | Crypto (KMS) | KMS | Key Vault keys | Cloud KMS | — |
@@ -40,6 +40,7 @@ Pick the extras your service needs:
 pip install "cloudrift[aws]"          # S3 + SQS + DocumentDB + SES + Redis client
 pip install "cloudrift[azure]"        # Blob + Service Bus + Cosmos + ACS Email + Redis client
 pip install "cloudrift[gcp]"          # GCS + Pub/Sub + Firestore + Secret Manager + KMS + Redis client
+pip install "cloudrift[self-hosted]"  # ElasticMQ + S3-compatible + MongoDB + Redis + SMTP, no cloud account
 pip install "cloudrift[cache]"        # Just Redis (any flavour)
 pip install "cloudrift[email]"        # Just raw SMTP (aiosmtplib)
 pip install "cloudrift[identity]"     # Workload identity token verification (no cloud SDK)
@@ -186,6 +187,44 @@ The chain is defined once in `cloudrift/core/gcp_credentials.py`.
 > internally with no injection point. Passing the flag there raises `TypeError` rather
 > than being silently ignored; pin a GCS identity with `service_account_file` /
 > `service_account_info` instead.
+
+---
+
+## Self-hosted / bare metal
+
+These providers need no cloud account. [`examples/self-hosted`](examples/self-hosted)
+is a Docker Compose stack of the servers behind them, and CI tests against it.
+
+| Category | Provider | Server |
+|---|---|---|
+| Storage | `s3_compatible` | SeaweedFS (tested); Ceph RGW, Garage and others speak the same API |
+| Messaging | `elasticmq` | ElasticMQ, which speaks the SQS API |
+| Document DB | `mongodb` | MongoDB, standalone or replica set |
+| Cache | `redis` | Redis, optionally with Sentinel for failover |
+| SQL, email, secrets | `postgres` / `mysql` / ..., `smtp`, `env` / `file` | — |
+
+Pub/sub, crypto (KMS), workload identity and sandboxes have no self-hosted provider yet.
+
+```python
+storage = get_storage("s3_compatible", bucket="files",
+                      endpoint_url="http://seaweedfs:8333",
+                      aws_access_key_id="...", aws_secret_access_key="...",
+                      public_endpoint_url="https://files.example.com")
+queue = get_queue("elasticmq", queue_url="http://elasticmq:9324/000000000000/jobs")
+mongo = get_mongodb("mongodb", host="m1,m2,m3", username="u", password="p",
+                    replica_set="rs0", tls_ca_file="/etc/ssl/ca.pem")
+cache = get_cache("redis", "from_sentinel", sentinels="s1:26379,s2:26379,s3:26379",
+                  service_name="mymaster", password="...")
+broker = cache_broker_url("redis", "redis.internal", 6380, password="...", ssl=True)
+```
+
+- **Presigned URLs:** set `public_endpoint_url` when browsers cannot reach
+  `endpoint_url`. The host is signed, so a URL cannot be rewritten afterwards.
+- **ElasticMQ** behaves like SQS (long polling, visibility timeouts, delays, FIFO,
+  dead-letter queues), with three differences to plan for: it is a **single server with
+  no replication**, it keeps messages **in memory unless `messages-storage` is enabled**,
+  and it has **no authentication**, so keep it on a private network.
+- **MongoDB** passwords are passed as they are; do not URL-encode them unless you use `uri=`.
 
 ---
 
@@ -854,6 +893,21 @@ URI is parsed with pymongo's own `uri_parser`, so a malformed URI fails in tests
 than at connect time. Real GCP emulators exist (`fake-gcs-server` honors
 `STORAGE_EMULATOR_HOST`, and the Pub/Sub emulator honors `PUBSUB_EMULATOR_HOST`) but
 need Docker or a JVM; the GCS factories accept `api_root=` to point at one.
+
+### Live self-hosted suite
+
+`tests/test_self_hosted_live.py` runs the self-hosted providers against real servers and
+skips whatever is not configured. The Sentinel test needs a group of your own.
+
+```bash
+export SELF_HOSTED_PASSWORD="$(openssl rand -hex 16)"
+./examples/self-hosted/wait.sh
+CLOUDRIFT_ELASTICMQ_URL=http://127.0.0.1:9324 \
+CLOUDRIFT_S3_ENDPOINT=http://127.0.0.1:8333 \
+CLOUDRIFT_MONGODB_HOST=127.0.0.1:27017 \
+CLOUDRIFT_REDIS_URL=redis://default:$SELF_HOSTED_PASSWORD@127.0.0.1:6379/0 \
+  uv run pytest tests/test_self_hosted_live.py
+```
 
 ### Live GCP integration suite
 

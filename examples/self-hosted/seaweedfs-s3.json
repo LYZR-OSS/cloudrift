@@ -1,0 +1,9 @@
+{
+  "identities": [
+    {
+      "name": "cloudrift",
+      "credentials": [{ "accessKey": "cloudrift", "secretKey": "cloudrift-test" }],
+      "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+    }
+  ]
+}
