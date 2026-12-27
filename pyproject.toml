@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "lyzr-cloudrift"
-version = "0.6.1"
+version = "0.7.0"
 description = "Cloud-agnostic abstraction for storage, messaging, document databases, cache, secrets, SQL, crypto (KMS), pub/sub, email, code sandboxes, serverless functions, and workload identity across AWS, Azure, and GCP"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -72,6 +72,14 @@ gcp = [
     "motor>=3.3.0",
     "pymongo>=4.7",
     "redis[hiredis]>=5.0.0",                # Memorystore for Redis / Valkey
+]
+self-hosted = [               # no cloud account: ElasticMQ, S3-compatible storage, MongoDB, Redis, SMTP
+    "aiobotocore>=3.9.1",     # SQS / S3 API clients for ElasticMQ and S3-compatible stores
+    "aiohttp>=3.14.4",        # security floor, as in the aws extra
+    "motor>=3.3.0",
+    "pymongo>=4.6.3",
+    "redis[hiredis]>=5.0.0",
+    "aiosmtplib>=3.0",
 ]
 cache = [
     "redis[hiredis]>=5.0.0",

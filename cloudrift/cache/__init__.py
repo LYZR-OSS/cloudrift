@@ -11,7 +11,8 @@ def cache_broker_url(
     port: int,
     password: str = "",
     db: int = 0,
-    ssl_cert_reqs: str = "CERT_NONE",
+    ssl_cert_reqs: str | None = None,
+    ssl: bool | None = None,
 ) -> str:
     """Return a Redis URL (``redis://`` or ``rediss://``) suitable for clients
     that require URL-based configuration — most notably Celery, which cannot
@@ -28,9 +29,11 @@ def cache_broker_url(
             self-hosted Redis. For ``elasticache`` / ``azure_redis`` /
             ``memorystore`` this is the AUTH token / access key / AUTH string.
         db: Redis database index.
-        ssl_cert_reqs: TLS verification mode for cloud providers. One of
-            ``CERT_NONE`` / ``CERT_OPTIONAL`` / ``CERT_REQUIRED`` (defaults to
-            ``CERT_REQUIRED``). Ignored when ``provider == "redis"``.
+        ssl_cert_reqs: TLS verification mode: ``CERT_NONE`` / ``CERT_OPTIONAL`` /
+            ``CERT_REQUIRED``. Defaults to ``CERT_NONE`` for the cloud providers
+            and ``CERT_REQUIRED`` for ``redis``. Unused without TLS.
+        ssl: Use TLS (``rediss://``). Only ``redis`` has a choice, and defaults
+            to plaintext; the cloud providers always use TLS here.
 
     Notes:
         Token-based auth (ElastiCache IAM, Azure Managed Identity / Service
@@ -51,7 +54,7 @@ def cache_broker_url(
     """
     # Validate eagerly so a bad value fails at the call site rather than at
     # connection time — applies to every provider, even where it's unused.
-    if ssl_cert_reqs not in _VALID_SSL_CERT_REQS:
+    if ssl_cert_reqs is not None and ssl_cert_reqs not in _VALID_SSL_CERT_REQS:
         raise ValueError(
             f"Invalid ssl_cert_reqs: {ssl_cert_reqs!r}. "
             f"Must be one of: {', '.join(_VALID_SSL_CERT_REQS)}."
@@ -67,9 +70,13 @@ def cache_broker_url(
     auth = f"default:{quote(password, safe='')}@" if password else ""
 
     if provider == "redis":
-        return f"redis://{auth}{host}:{port}/{db}"
+        if not ssl:
+            return f"redis://{auth}{host}:{port}/{db}"
+        return f"rediss://{auth}{host}:{port}/{db}?ssl_cert_reqs={ssl_cert_reqs or 'CERT_REQUIRED'}"
     if provider in ("elasticache", "azure_redis", "memorystore"):
-        return f"rediss://{auth}{host}:{port}/{db}?ssl_cert_reqs={ssl_cert_reqs}"
+        if ssl is False:
+            raise ValueError(f"ssl=False is not supported for {provider!r}: its URL is always TLS.")
+        return f"rediss://{auth}{host}:{port}/{db}?ssl_cert_reqs={ssl_cert_reqs or 'CERT_NONE'}"
     raise ValueError(
         f"Unsupported cache provider for broker URL: {provider!r}. "
         "Must be one of: 'redis', 'elasticache', 'azure_redis', 'memorystore'."
@@ -93,6 +100,8 @@ def get_cache(provider: str, auth_method: str, **kwargs) -> CacheBackend:
 
         get_cache("redis", "from_credentials", host="localhost", port=6379)
         get_cache("redis", "from_url", url="rediss://user:pass@host:6380/0")
+        get_cache("redis", "from_sentinel", sentinels="s1:26379,s2:26379,s3:26379",
+                  service_name="mymaster", password="...")
         get_cache("elasticache", "from_auth_token", host="...", auth_token="...")
         get_cache("elasticache", "from_iam_auth", host="...", username="...", region="us-east-1")
         get_cache("azure_redis", "from_access_key", host="...", access_key="...")

@@ -26,6 +26,14 @@ class AWSS3Client:
     - ``from_iam_role``    — instance profile / environment / ECS task role
     - ``from_profile``     — named profile from ``~/.aws/credentials``
     - ``from_assume_role`` — STS AssumeRole into a target role (cross-account)
+    - ``from_endpoint``    — self-hosted S3-compatible store (SeaweedFS, Ceph, ...)
+
+    ``public_endpoint_url`` is the address presigned URLs point at, for when
+    clients outside the network cannot reach ``endpoint_url``. The host is part
+    of the signature, so the URL cannot be rewritten after signing.
+
+    ``config_overrides`` is passed to botocore's ``Config`` and wins over the
+    defaults set here.
     """
 
     def __init__(
@@ -33,21 +41,33 @@ class AWSS3Client:
         session: AioSession,
         *,
         endpoint_url: str | None = None,
+        public_endpoint_url: str | None = None,
         max_pool_connections: int = 50,
         connect_timeout: float = 10.0,
         read_timeout: float = 60.0,
         client_kwargs: dict | None = None,
+        config_overrides: dict | None = None,
     ) -> None:
         self._session = session
         self._endpoint_url = endpoint_url
-        self._config = Config(
-            max_pool_connections=max_pool_connections,
-            connect_timeout=connect_timeout,
-            read_timeout=read_timeout,
-        )
+        self._public_endpoint_url = public_endpoint_url
+        config: dict = {
+            "max_pool_connections": max_pool_connections,
+            "connect_timeout": connect_timeout,
+            "read_timeout": read_timeout,
+        }
+        if endpoint_url or public_endpoint_url:
+            # botocore presigns with legacy SigV2 in us-east-1 unless told
+            # otherwise, and many S3-compatible stores accept only SigV4.
+            config["signature_version"] = "s3v4"
+        config.update(config_overrides or {})
+        self._config = Config(**config)
         self._client_kwargs = client_kwargs or {}
         self._client_cm = None
         self._client = None
+        # Signs URLs for public_endpoint_url; never opens a connection.
+        self._presign_cm = None
+        self._presign_client = None
         self._lock = asyncio.Lock()
 
     # ------------------------------------------------------------------
@@ -128,6 +148,52 @@ class AWSS3Client:
         )
         return cls(session, endpoint_url=endpoint_url, **kwargs)
 
+    @classmethod
+    def from_endpoint(
+        cls,
+        endpoint_url: str,
+        aws_access_key_id: str,
+        aws_secret_access_key: str,
+        region: str = "us-east-1",
+        public_endpoint_url: str | None = None,
+        addressing_style: str = "path",
+        config_overrides: dict | None = None,
+        **kwargs,
+    ) -> "AWSS3Client":
+        """Connect to a self-hosted S3-compatible store.
+
+        Unlike the other constructors, the endpoint and credentials are required,
+        so a missing setting fails here instead of falling through to AWS.
+
+        Args:
+            endpoint_url: Address this service uses, e.g. ``http://seaweedfs:8333``.
+            region: Must match the store's configured region if it checks one.
+            public_endpoint_url: Address to put in presigned URLs, if different.
+            addressing_style: ``"path"`` (default) or ``"virtual"``, which needs
+                wildcard DNS for the buckets.
+        """
+        if not endpoint_url or not aws_access_key_id or not aws_secret_access_key:
+            raise ValueError(
+                "s3_compatible requires endpoint_url, aws_access_key_id and aws_secret_access_key"
+            )
+        config = {
+            "s3": {"addressing_style": addressing_style},
+            # Current SDKs add CRC32 trailers to every upload, which a number of
+            # S3-compatible stores reject or store as part of the object.
+            "request_checksum_calculation": "when_required",
+            "response_checksum_validation": "when_required",
+            **(config_overrides or {}),
+        }
+        return cls.from_access_key(
+            aws_access_key_id=aws_access_key_id,
+            aws_secret_access_key=aws_secret_access_key,
+            region=region,
+            endpoint_url=endpoint_url,
+            public_endpoint_url=public_endpoint_url,
+            config_overrides=config,
+            **kwargs,
+        )
+
     # ------------------------------------------------------------------
     # Bucket view factory
     # ------------------------------------------------------------------
@@ -162,11 +228,38 @@ class AWSS3Client:
                     raise
         return self._client
 
+    async def _ensure_presigner(self):
+        """The client that signs URLs: the main one unless a public endpoint is set."""
+        if not self._public_endpoint_url:
+            return await self._ensure()
+        if self._presign_client is not None:
+            return self._presign_client
+        async with self._lock:
+            if self._presign_client is None:
+                self._presign_cm = self._session.create_client(
+                    "s3",
+                    endpoint_url=self._public_endpoint_url,
+                    config=self._config,
+                    **self._client_kwargs,
+                )
+                try:
+                    self._presign_client = await self._presign_cm.__aenter__()
+                except Exception:
+                    self._presign_cm = None
+                    raise
+        return self._presign_client
+
     async def close(self) -> None:
         client_cm, self._client_cm = self._client_cm, None
+        presign_cm, self._presign_cm = self._presign_cm, None
         self._client = None
-        if client_cm is not None:
-            await client_cm.__aexit__(None, None, None)
+        self._presign_client = None
+        try:
+            if client_cm is not None:
+                await client_cm.__aexit__(None, None, None)
+        finally:
+            if presign_cm is not None:
+                await presign_cm.__aexit__(None, None, None)
 
     async def __aenter__(self) -> "AWSS3Client":
         return self
@@ -272,6 +365,11 @@ class AWSS3Backend(StorageBackend):
         )
         return cls(bucket, client, owns_client=True)
 
+    @classmethod
+    def from_endpoint(cls, bucket: str, **kwargs) -> "AWSS3Backend":
+        """Self-hosted S3-compatible store; see :meth:`AWSS3Client.from_endpoint`."""
+        return cls(bucket, AWSS3Client.from_endpoint(**kwargs), owns_client=True)
+
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
@@ -332,7 +430,7 @@ class AWSS3Backend(StorageBackend):
             self._raise(e, prefix)
 
     async def presigned_url(self, key: str, expires_in: int = 3600) -> str:
-        client = await self._client._ensure()
+        client = await self._client._ensure_presigner()
         try:
             return await client.generate_presigned_url(
                 "get_object",

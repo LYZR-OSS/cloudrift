@@ -1,5 +1,6 @@
 import asyncio
 import json
+from urllib.parse import urlsplit
 
 from aiobotocore.session import AioSession
 from botocore.config import Config
@@ -27,6 +28,7 @@ class AWSSQSBackend(MessagingBackend):
     - ``from_iam_role``    — instance profile / environment / ECS task role
     - ``from_profile``     — named profile from ``~/.aws/credentials``
     - ``from_assume_role`` — STS AssumeRole into a target role (cross-account)
+    - ``from_elasticmq``   — self-hosted ElasticMQ (SQS-compatible), no AWS account
     """
 
     def __init__(
@@ -151,6 +153,39 @@ class AWSSQSBackend(MessagingBackend):
             region=region,
         )
         return cls(queue_url, session, endpoint_url=endpoint_url, **kwargs)
+
+    @classmethod
+    def from_elasticmq(
+        cls,
+        queue_url: str,
+        endpoint_url: str | None = None,
+        region: str = "us-east-1",
+        aws_access_key_id: str = "elasticmq",
+        aws_secret_access_key: str = "elasticmq",
+        **kwargs,
+    ) -> "AWSSQSBackend":
+        """Connect to a self-hosted ElasticMQ server over the SQS API.
+
+        ``endpoint_url`` defaults to the origin of ``queue_url``; pass it when the
+        server is behind a path prefix. ElasticMQ does not check credentials, but
+        the SDK must sign with something: the fixed placeholders keep it from
+        looking for (and sending a signature made with) ambient AWS credentials.
+        """
+        if endpoint_url is None:
+            parts = urlsplit(queue_url)
+            if parts.scheme not in ("http", "https") or not parts.netloc:
+                raise ValueError(
+                    f"queue_url must be a full http(s) URL for ElasticMQ, got {queue_url!r}"
+                )
+            endpoint_url = f"{parts.scheme}://{parts.netloc}"
+        return cls.from_access_key(
+            queue_url,
+            aws_access_key_id=aws_access_key_id,
+            aws_secret_access_key=aws_secret_access_key,
+            region=region,
+            endpoint_url=endpoint_url,
+            **kwargs,
+        )
 
     # ------------------------------------------------------------------
     # Internal lifecycle
@@ -420,7 +455,7 @@ class AWSSQSBackend(MessagingBackend):
 
     def _raise(self, exc: ClientError):
         code = exc.response["Error"]["Code"]
-        if code == "AWS.SimpleQueueService.NonExistentQueue":
+        if code in ("AWS.SimpleQueueService.NonExistentQueue", "QueueDoesNotExist"):
             raise QueueNotFoundError(f"Queue not found: {self.queue_url}") from exc
         if code in (
             "SendMessageBatchRequestEntry.SendMessageBatchRequestEntryId",

@@ -24,6 +24,38 @@ jobs:
       - name: Run tests
         run: uv run pytest tests/ -v --ignore=tests/integration
 
+  # The self-hosted providers against real servers, not mocks.
+  self-hosted:
+    runs-on: ubuntu-latest
+    env:
+      CLOUDRIFT_ELASTICMQ_URL: http://127.0.0.1:9324
+      CLOUDRIFT_S3_ENDPOINT: http://127.0.0.1:8333
+      CLOUDRIFT_MONGODB_HOST: 127.0.0.1:27017
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          python-version: "3.11"
+
+      # Locked versions and no build step; pytest finds the package in the checkout.
+      - name: Install dependencies
+        run: uv sync --frozen --no-build --no-install-project --extra dev
+
+      - name: Choose a password for this run
+        run: |
+          generated="$(openssl rand -hex 16)"
+          echo "SELF_HOSTED_PASSWORD=$generated" >> "$GITHUB_ENV"
+          echo "CLOUDRIFT_REDIS_URL=redis://default:$generated@127.0.0.1:6379/0" >> "$GITHUB_ENV"
+
+      - name: Start the servers
+        run: ./examples/self-hosted/wait.sh
+
+      - name: Run live tests
+        run: .venv/bin/python -m pytest tests/test_self_hosted_live.py -v
+
   # An extra must work on its own: `cloudrift[identity]` installs no cloud SDK,
   # so `import cloudrift` must not pull in another category's dependencies.
   identity-extra-alone:

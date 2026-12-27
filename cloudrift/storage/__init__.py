@@ -9,7 +9,8 @@ def get_storage(provider: str, **kwargs) -> StorageBackend:
     connection pool across multiple buckets/containers.
 
     Args:
-        provider: ``"s3"``, ``"azure_blob"``, or ``"gcs"``.
+        provider: ``"s3"``, ``"azure_blob"``, ``"gcs"``, or ``"s3_compatible"``
+            (self-hosted: SeaweedFS, Ceph RGW, Garage, ...).
         **kwargs: Provider-specific config. The factory routes to the appropriate
             ``from_*`` classmethod based on which credential keys are present.
 
@@ -21,6 +22,9 @@ def get_storage(provider: str, **kwargs) -> StorageBackend:
         get_storage("s3", bucket="b", aws_access_key_id="AKIA...", aws_secret_access_key="...")
         get_storage("s3", bucket="b", role_arn="arn:aws:iam::...:role/x", external_id="...")
         get_storage("s3", bucket="b", profile_name="dev")
+        get_storage("s3_compatible", bucket="b", endpoint_url="http://seaweedfs:8333",
+                    aws_access_key_id="...", aws_secret_access_key="...",
+                    public_endpoint_url="https://files.example.com")
         get_storage("azure_blob", connection_string="...", container="my-container")
         get_storage("azure_blob", account_url="...", account_key="...", container="c")
         get_storage("azure_blob", account_url="...", sas_token="...", container="c")
@@ -38,6 +42,11 @@ def get_storage(provider: str, **kwargs) -> StorageBackend:
         if "profile_name" in kwargs:
             return AWSS3Backend.from_profile(**kwargs)
         return AWSS3Backend.from_iam_role(**kwargs)
+
+    if provider == "s3_compatible":
+        from cloudrift.storage.s3 import AWSS3Backend
+
+        return AWSS3Backend.from_endpoint(**kwargs)
 
     if provider == "azure_blob":
         from cloudrift.storage.azure_blob import AzureBlobBackend
@@ -62,7 +71,8 @@ def get_storage(provider: str, **kwargs) -> StorageBackend:
         return GCSBackend.from_application_default(**kwargs)
 
     raise ValueError(
-        f"Unknown storage provider: {provider!r}. Choose 's3', 'azure_blob', or 'gcs'."
+        f"Unknown storage provider: {provider!r}. "
+        "Choose 's3', 'azure_blob', 'gcs', or 's3_compatible'."
     )
 
 
@@ -72,10 +82,11 @@ def get_storage_client(provider: str, **kwargs):
     Returns an :class:`AWSS3Client`, :class:`AzureBlobClient`, or
     :class:`GCSClient` that can serve multiple buckets/containers from a single
     connection pool. Get a :class:`StorageBackend` view via
-    ``client.bucket(name)`` (S3, GCS) or ``client.container(name)`` (Azure).
+    ``client.bucket(name)`` (S3, S3-compatible, GCS) or ``client.container(name)`` (Azure).
 
     Args:
-        provider: ``"s3"``, ``"azure_blob"``, or ``"gcs"``.
+        provider: ``"s3"``, ``"azure_blob"``, ``"gcs"``, or ``"s3_compatible"``
+            (self-hosted: SeaweedFS, Ceph RGW, Garage, ...).
         **kwargs: Same auth-method routing as :func:`get_storage`, but without
             ``bucket`` / ``container``.
 
@@ -96,6 +107,11 @@ def get_storage_client(provider: str, **kwargs):
         if "profile_name" in kwargs:
             return AWSS3Client.from_profile(**kwargs)
         return AWSS3Client.from_iam_role(**kwargs)
+
+    if provider == "s3_compatible":
+        from cloudrift.storage.s3 import AWSS3Client
+
+        return AWSS3Client.from_endpoint(**kwargs)
 
     if provider == "azure_blob":
         from cloudrift.storage.azure_blob import AzureBlobClient
@@ -120,7 +136,8 @@ def get_storage_client(provider: str, **kwargs):
         return GCSClient.from_application_default(**kwargs)
 
     raise ValueError(
-        f"Unknown storage provider: {provider!r}. Choose 's3', 'azure_blob', or 'gcs'."
+        f"Unknown storage provider: {provider!r}. "
+        "Choose 's3', 'azure_blob', 'gcs', or 's3_compatible'."
     )
 
 

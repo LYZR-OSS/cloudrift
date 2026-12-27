@@ -24,7 +24,8 @@ def get_mongodb(provider: str, **kwargs) -> AsyncIOMotorClient:
     """Factory to build an async MongoDB client for the given provider.
 
     Args:
-        provider: ``"documentdb"``, ``"cosmos"``, or ``"firestore"``.
+        provider: ``"documentdb"``, ``"cosmos"``, ``"firestore"``, or ``"mongodb"``
+            (self-hosted).
         **kwargs: Provider-specific config. Routed to the appropriate
             ``connect_*`` function based on which keys are present.
 
@@ -35,6 +36,9 @@ def get_mongodb(provider: str, **kwargs) -> AsyncIOMotorClient:
         get_mongodb("documentdb", host="...", port=27017,
                     username="u", password="p",
                     tls_cert_key_file="/path/to/client.pem")
+        get_mongodb("mongodb", uri="mongodb://u:p@m1,m2,m3/?replicaSet=rs0")
+        get_mongodb("mongodb", host="m1,m2,m3", username="u", password="p",
+                    replica_set="rs0", tls=True)
         get_mongodb("cosmos", connection_string="mongodb://...")
         get_mongodb("cosmos", account="myacct", account_key="...")
         get_mongodb("firestore", uid="f116f93a-...", location="nam5",
@@ -67,9 +71,16 @@ def get_mongodb(provider: str, **kwargs) -> AsyncIOMotorClient:
 
         return _route_firestore(firestore, kwargs)
 
+    if provider == "mongodb":
+        from cloudrift.document import mongodb
+
+        if "uri" in kwargs:
+            return mongodb.connect_uri(**kwargs)
+        return mongodb.connect_hosts(**kwargs)
+
     raise ValueError(
         f"Unknown document DB provider: {provider!r}. "
-        "Choose 'documentdb', 'cosmos', or 'firestore'."
+        "Choose 'documentdb', 'cosmos', 'firestore', or 'mongodb'."
     )
 
 
@@ -81,7 +92,8 @@ def get_mongodb_sync(provider: str, **kwargs) -> MongoClient:
     event loop.
 
     Args:
-        provider: ``"documentdb"``, ``"cosmos"``, or ``"firestore"``.
+        provider: ``"documentdb"``, ``"cosmos"``, ``"firestore"``, or ``"mongodb"``
+            (self-hosted).
         **kwargs: Provider-specific config. Routed to the appropriate
             ``connect_*`` function based on which keys are present.
 
@@ -89,6 +101,9 @@ def get_mongodb_sync(provider: str, **kwargs) -> MongoClient:
         get_mongodb_sync("documentdb", uri="mongodb://...")
         get_mongodb_sync("documentdb", host="...", port=27017,
                          username="u", password="p")
+        get_mongodb_sync("mongodb", uri="mongodb://u:p@m1,m2,m3/?replicaSet=rs0")
+        get_mongodb_sync("mongodb", host="m1,m2,m3", username="u", password="p",
+                         replica_set="rs0", tls=True)
         get_mongodb_sync("cosmos", connection_string="mongodb://...")
         get_mongodb_sync("cosmos", account="myacct", account_key="...")
         get_mongodb_sync("firestore", uid="f116f93a-...", location="nam5",
@@ -118,9 +133,16 @@ def get_mongodb_sync(provider: str, **kwargs) -> MongoClient:
 
         return _route_firestore(firestore_sync, kwargs)
 
+    if provider == "mongodb":
+        from cloudrift.document import mongodb_sync
+
+        if "uri" in kwargs:
+            return mongodb_sync.connect_uri(**kwargs)
+        return mongodb_sync.connect_hosts(**kwargs)
+
     raise ValueError(
         f"Unknown document DB provider: {provider!r}. "
-        "Choose 'documentdb', 'cosmos', or 'firestore'."
+        "Choose 'documentdb', 'cosmos', 'firestore', or 'mongodb'."
     )
 
 
