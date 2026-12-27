@@ -153,7 +153,10 @@ load-bearing:
   (genuine, not yet authorized), and only its `validate(audiences=...,
   required_roles=...)` returns a `WorkloadPrincipal`. Both arguments are
   required and non-empty; don't give either a default, or a caller can skip the
-  check that stops tokens minted for other apps. Authorization, tenant mapping and credential issuance are the
+  check that stops tokens minted for other apps. The one exception is a provider
+  whose tokens carry no roles at all (`roles_supported=False`, EKS): there
+  `required_roles` is still required but must be passed empty, and a non-empty
+  one raises `IdentityNotConfiguredError`. Authorization, tenant mapping and credential issuance are the
   caller's, and must not migrate in here — that is application policy, which is
   exactly what this package has no business knowing.
 
@@ -190,9 +193,21 @@ has its own client id) while one verifier serves everyone.
 
 Verifiers are constructed with a plain `__init__`, like the credential-free
 `env`/`file`/`memory` secrets backends: `from_*` names a credential source, and
-a verifier has none. When adding AWS (EKS/IRSA) or GCP (GKE Workload Identity),
-subclass `OIDCWorkloadVerifier` and add a factory branch — the base needs no
-change, which is the point of it being provider-neutral.
+a verifier has none. When adding GCP (GKE Workload Identity), subclass
+`OIDCWorkloadVerifier` and add a factory branch, as `eks.py` does.
+
+EKS is the opposite of Entra on pinning, and that is deliberate too: every
+cluster is its own issuer with its own keys at `<issuer>/keys`, so
+`get_workload_verifier("eks", issuer=...)` is **pinned to one cluster** and a
+caller holds one verifier per registered issuer. Don't "help" by reading the
+issuer off the unverified token: that lets any caller choose where keys are
+fetched from. The issuer is held to the EKS-hosted shape at construction
+(region label included, so the host cannot be an S3 endpoint under the same
+domain); don't loosen it to accept arbitrary hosts. `principal_id` is the
+service account `sub` and is unique per cluster only, so registrations key on
+`(issuer, principal_id)`. A token whose audience is `sts.amazonaws.com` or
+`pods.eks.amazonaws.com` is the pod's AWS credential and is refused in
+`_decoded`, whatever audiences the caller accepts.
 
 ### Errors
 
@@ -217,7 +232,7 @@ Backends hold one long-lived, connection-pooled async client meant to be constru
 | Crypto (KMS) | `get_crypto` | `aws_kms` | `azure_keyvault` | `gcp_kms` | — |
 | Pub/Sub | `get_pubsub` | `sns` | `azure_eventgrid` | `gcp_pubsub` | — |
 | Email | `get_email` | `ses` | `azure_acs` | — (use `smtp`) | `smtp` |
-| Workload identity | `get_workload_verifier` | — (not yet) | `entra` | — (not yet) | — |
+| Workload identity | `get_workload_verifier` | `eks` | `entra` | — (not yet) | — |
 | Functions | `get_functions` | `aws_lambda` | — (not yet) | — (not yet) | `local` (subprocess) |
 
 ## Known abstraction gaps

@@ -17,9 +17,11 @@ def get_workload_verifier(provider: str, **kwargs) -> WorkloadIdentityVerifier:
 
     Args:
         provider: ``"entra"`` (Microsoft Entra -- Azure managed identity and
-            workload identity federation).
+            workload identity federation) or ``"eks"`` (Amazon EKS service
+            account tokens, one verifier per cluster).
         **kwargs: Provider-specific config, passed to the verifier's
-            constructor.
+            constructor. ``"eks"`` requires ``issuer``, the cluster's OIDC
+            issuer URL.
 
     Returns:
         A WorkloadIdentityVerifier instance. Construct once at startup and
@@ -28,7 +30,8 @@ def get_workload_verifier(provider: str, **kwargs) -> WorkloadIdentityVerifier:
         decoded token against your own registrations.
 
     Raises:
-        ValueError: unknown provider.
+        ValueError: unknown provider, or an ``issuer`` that is not an EKS
+            issuer URL.
 
     Examples:
         verifier = get_workload_verifier("entra")
@@ -37,16 +40,27 @@ def get_workload_verifier(provider: str, **kwargs) -> WorkloadIdentityVerifier:
             audiences=["api://my-service"], required_roles=["Agents.Invoke"]
         )
 
+        verifier = get_workload_verifier(
+            "eks", issuer="https://oidc.eks.us-east-1.amazonaws.com/id/EXAMPLE0123456789"
+        )
+        decoded = await verifier.decode(token)
+        # A service account token carries no roles, so none can be required.
+        principal = decoded.validate(audiences=["https://my-service"], required_roles=[])
+
     Note:
-        AWS (EKS/IRSA) and GCP (GKE Workload Identity) issue comparable OIDC
-        tokens and fit ``OIDCWorkloadVerifier`` without changes to the base --
-        they are simply not implemented yet, and a provider is added here
-        rather than by subclassing outside the package.
+        GCP (GKE Workload Identity) issues comparable OIDC tokens and is not
+        implemented yet. A provider is added here rather than by subclassing
+        outside the package.
     """
     if provider == "entra":
         from cloudrift.identity.entra import EntraWorkloadVerifier
 
         return EntraWorkloadVerifier(**kwargs)
+
+    if provider == "eks":
+        from cloudrift.identity.eks import EKSWorkloadVerifier
+
+        return EKSWorkloadVerifier(**kwargs)
 
     raise ValueError(f"Unsupported workload identity provider: {provider}")
 
