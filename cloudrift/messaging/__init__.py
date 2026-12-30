@@ -10,7 +10,8 @@ def get_queue(provider: str, **kwargs) -> MessagingBackend:
     """Factory to instantiate a messaging backend.
 
     Args:
-        provider: ``"sqs"``, ``"azure_bus"``, or ``"gcp_pubsub"``.
+        provider: ``"sqs"``, ``"azure_bus"``, ``"gcp_pubsub"``, or ``"elasticmq"``
+            (self-hosted, SQS-compatible).
         **kwargs: Provider-specific config. The factory routes to the appropriate
             ``from_*`` classmethod based on which credential keys are present.
 
@@ -22,6 +23,7 @@ def get_queue(provider: str, **kwargs) -> MessagingBackend:
         get_queue("sqs", queue_url="...", region="us-east-1", exclude_env_credentials=True)
         get_queue("sqs", queue_url="...", aws_access_key_id="...", aws_secret_access_key="...")
         get_queue("sqs", queue_url="...", role_arn="arn:aws:iam::...:role/x", external_id="...")
+        get_queue("elasticmq", queue_url="http://elasticmq:9324/000000000000/jobs")
         get_queue("azure_bus", connection_string="...", queue_name="my-queue")
         get_queue("azure_bus", fully_qualified_namespace="ns.servicebus.windows.net",
                    queue_name="q", client_id="...", client_secret="...", tenant_id="...")
@@ -45,6 +47,11 @@ def get_queue(provider: str, **kwargs) -> MessagingBackend:
             return AWSSQSBackend.from_profile(**kwargs)
         return AWSSQSBackend.from_iam_role(**kwargs)
 
+    if provider == "elasticmq":
+        from cloudrift.messaging.sqs import AWSSQSBackend
+
+        return AWSSQSBackend.from_elasticmq(**kwargs)
+
     if provider == "azure_bus":
         from cloudrift.messaging.azure_bus import AzureServiceBusBackend
 
@@ -64,7 +71,8 @@ def get_queue(provider: str, **kwargs) -> MessagingBackend:
         return GCPPubSubBackend.from_application_default(**kwargs)
 
     raise ValueError(
-        f"Unknown messaging provider: {provider!r}. Choose 'sqs', 'azure_bus', or 'gcp_pubsub'."
+        f"Unknown messaging provider: {provider!r}. "
+        "Choose 'sqs', 'azure_bus', 'gcp_pubsub', or 'elasticmq'."
     )
 
 

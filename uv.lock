@@ -1623,7 +1623,7 @@ wheels = [
 
 [[package]]
 name = "lyzr-cloudrift"
-version = "0.6.2"
+version = "0.7.1"
 source = { editable = "." }
 
 [package.optional-dependencies]
@@ -1743,6 +1743,14 @@ sandbox-azure = [
 sandbox-e2b = [
     { name = "e2b" },
 ]
+self-hosted = [
+    { name = "aiobotocore" },
+    { name = "aiohttp" },
+    { name = "aiosmtplib" },
+    { name = "motor" },
+    { name = "pymongo" },
+    { name = "redis", extra = ["hiredis"] },
+]
 sql = [
     { name = "aioodbc" },
     { name = "azure-identity" },
@@ -1784,18 +1792,21 @@ requires-dist = [
     { name = "aiobotocore", marker = "extra == 'dev'", specifier = ">=3.9.1" },
     { name = "aiobotocore", marker = "extra == 'functions-aws'", specifier = ">=3.9.1" },
     { name = "aiobotocore", marker = "extra == 'sandbox-aws'", specifier = ">=3.9.1" },
+    { name = "aiobotocore", marker = "extra == 'self-hosted'", specifier = ">=3.9.1" },
     { name = "aiohttp", marker = "extra == 'all'", specifier = ">=3.14.4" },
     { name = "aiohttp", marker = "extra == 'aws'", specifier = ">=3.14.4" },
     { name = "aiohttp", marker = "extra == 'functions-aws'", specifier = ">=3.14.4" },
     { name = "aiohttp", marker = "extra == 'gcp'", specifier = ">=3.14.4" },
     { name = "aiohttp", marker = "extra == 'sandbox-aws'", specifier = ">=3.14.4" },
     { name = "aiohttp", marker = "extra == 'sandbox-azure'", specifier = ">=3.14.4" },
+    { name = "aiohttp", marker = "extra == 'self-hosted'", specifier = ">=3.14.4" },
     { name = "aioodbc", marker = "extra == 'all'", specifier = ">=0.4" },
     { name = "aioodbc", marker = "extra == 'sql'", specifier = ">=0.4" },
     { name = "aioodbc", marker = "extra == 'sql-mssql'", specifier = ">=0.4" },
     { name = "aiosmtplib", marker = "extra == 'all'", specifier = ">=3.0" },
     { name = "aiosmtplib", marker = "extra == 'dev'", specifier = ">=3.0" },
     { name = "aiosmtplib", marker = "extra == 'email'", specifier = ">=3.0" },
+    { name = "aiosmtplib", marker = "extra == 'self-hosted'", specifier = ">=3.0" },
     { name = "azure-communication-email", marker = "extra == 'all'", specifier = ">=1.0.0" },
     { name = "azure-communication-email", marker = "extra == 'azure'", specifier = ">=1.0.0" },
     { name = "azure-communication-email", marker = "extra == 'dev'", specifier = ">=1.0.0" },
@@ -1860,6 +1871,7 @@ requires-dist = [
     { name = "motor", marker = "extra == 'azure'", specifier = ">=3.3.0" },
     { name = "motor", marker = "extra == 'dev'", specifier = ">=3.3.0" },
     { name = "motor", marker = "extra == 'gcp'", specifier = ">=3.3.0" },
+    { name = "motor", marker = "extra == 'self-hosted'", specifier = ">=3.3.0" },
     { name = "mysql-connector-python", marker = "extra == 'all'", specifier = ">=8.2" },
     { name = "mysql-connector-python", marker = "extra == 'sql'", specifier = ">=8.2" },
     { name = "mysql-connector-python", marker = "extra == 'sql-mysql'", specifier = ">=8.2" },
@@ -1876,6 +1888,7 @@ requires-dist = [
     { name = "pyjwt", extras = ["crypto"], marker = "extra == 'identity'", specifier = ">=2.15.0" },
     { name = "pymongo", marker = "extra == 'azure'", specifier = ">=4.6.3" },
     { name = "pymongo", marker = "extra == 'gcp'", specifier = ">=4.7" },
+    { name = "pymongo", marker = "extra == 'self-hosted'", specifier = ">=4.6.3" },
     { name = "pymongo", extras = ["aws"], marker = "extra == 'all'", specifier = ">=4.7" },
     { name = "pymongo", extras = ["aws"], marker = "extra == 'aws'", specifier = ">=4.6.3" },
     { name = "pymongo", extras = ["aws"], marker = "extra == 'dev'", specifier = ">=4.7" },
@@ -1886,9 +1899,10 @@ requires-dist = [
     { name = "redis", extras = ["hiredis"], marker = "extra == 'azure'", specifier = ">=5.0.0" },
     { name = "redis", extras = ["hiredis"], marker = "extra == 'cache'", specifier = ">=5.0.0" },
     { name = "redis", extras = ["hiredis"], marker = "extra == 'gcp'", specifier = ">=5.0.0" },
+    { name = "redis", extras = ["hiredis"], marker = "extra == 'self-hosted'", specifier = ">=5.0.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.4.0" },
 ]
-provides-extras = ["aws", "azure", "gcp", "cache", "email", "identity", "sandbox-aws", "sandbox-azure", "sandbox-e2b", "functions-aws", "sql-postgres", "sql-mysql", "sql-mssql", "sql-oracle", "sql-databricks", "sql", "all", "dev"]
+provides-extras = ["aws", "azure", "gcp", "self-hosted", "cache", "email", "identity", "sandbox-aws", "sandbox-azure", "sandbox-e2b", "functions-aws", "sql-postgres", "sql-mysql", "sql-mssql", "sql-oracle", "sql-databricks", "sql", "all", "dev"]
 
 [package.metadata.requires-dev]
 dev = [{ name = "fakeredis", specifier = ">=2.35.1" }]

@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-`lyzr-cloudrift` is a cloud-agnostic abstraction layer for Lyzr microservices, covering twelve categories: **storage**, **messaging**, **document DB**, **cache**, **secrets**, **SQL**, **crypto (KMS)**, **pub/sub**, **email**, **sandbox**, **functions**, and **workload identity**. Each category exposes the same interface across AWS, Azure, GCP, and (for cache/email) self-hosted backends, so a service swaps providers by changing a single string. Everything is **async-first** — public methods are `async def`, backed by native-async SDK clients (`aiobotocore`, `azure.*.aio`, `gcloud-aio-storage`, Google async GAPIC clients, `motor`, `redis.asyncio`, `aiosmtplib`); there is no thread-pool wrapping. The one deliberate exception: the document category also exposes an **optional sync factory** (`get_mongodb_sync`, returns a plain `pymongo` client) for callers on sync frameworks.
+`lyzr-cloudrift` is a cloud-agnostic abstraction layer for Lyzr microservices, covering twelve categories: **storage**, **messaging**, **document DB**, **cache**, **secrets**, **SQL**, **crypto (KMS)**, **pub/sub**, **email**, **sandbox**, **functions**, and **workload identity**. Each category exposes the same interface across AWS, Azure, GCP, and self-hosted backends (not yet for pub/sub, crypto, identity or sandbox), so a service swaps providers by changing a single string. Everything is **async-first** — public methods are `async def`, backed by native-async SDK clients (`aiobotocore`, `azure.*.aio`, `gcloud-aio-storage`, Google async GAPIC clients, `motor`, `redis.asyncio`, `aiosmtplib`); there is no thread-pool wrapping. The one deliberate exception: the document category also exposes an **optional sync factory** (`get_mongodb_sync`, returns a plain `pymongo` client) for callers on sync frameworks.
 
 ## Commands
 
@@ -130,6 +130,16 @@ The four Redis backends (`redis`, `elasticache`, `azure_redis`, `memorystore`) s
 ElastiCache IAM tokens are signed by AWS's `developer-toolkit-elasticache` for the **cache name** (replication group ID, or serverless cache name), never the endpoint; a token signed for the endpoint is well-formed but always rejected. `cache_name` is therefore required; don't derive it from the host, since AWS does not guarantee endpoint formats. `serverless=True` changes the token, and a node-based cache rejects that token. Valkey is served by the `elasticache` provider; there is no separate `valkey` one.
 
 Memorystore differs from the other two managed Redis products in its **defaults**, and the constructors deliberately match the product rather than the house style: AUTH and in-transit encryption are both opt-in on Memorystore, so `from_auth_string` defaults to `ssl=False` (ElastiCache and Azure default to TLS on). Its server certificate is signed by a per-instance CA absent from the system trust store, so `from_server_ca_cert` makes `ssl_ca_certs` a **required** positional-ish argument instead of the optional one it is elsewhere — TLS without it always fails verification. Don't "harmonize" these defaults; they encode real product behavior.
+
+### Self-hosted providers reuse the wire-compatible backend
+
+`elasticmq` and `s3_compatible` are **not** separate backends: they are extra constructors (`AWSSQSBackend.from_elasticmq`, `AWSS3Client.from_endpoint`) on the AWS ones, because the servers speak the same API. What the separate provider names buy is a configuration that **cannot fall through to AWS**: the endpoint is mandatory (ElasticMQ derives it from `queue_url`) and the ambient credential chain is never consulted. Keep it that way — don't add an IAM/env fallback to them.
+
+`from_endpoint` also turns off the SDK's default CRC32 checksums, which many S3-compatible stores mishandle, and any custom endpoint forces SigV4 (botocore otherwise presigns with SigV2 in us-east-1). `public_endpoint_url` needs its own SDK client because the host is part of the signature; that client only signs and never connects.
+
+`mongodb` is a separate module from `documentdb` because the defaults differ: DocumentDB requires auth and TLS, self-hosted MongoDB requires neither. Its options live once in `document/_mongodb_options.py`, shared by the async and sync modules.
+
+`tests/test_self_hosted_live.py` runs these against real servers from `examples/self-hosted/`; CI has a job for it.
 
 ### Workload identity is a verifier, not a client
 
