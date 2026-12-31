@@ -7,6 +7,8 @@ not the endpoint.
 """
 
 import asyncio
+import threading
+import time
 from contextlib import asynccontextmanager
 from urllib.parse import parse_qs, urlsplit
 
@@ -80,13 +82,14 @@ def test_temporary_credentials_are_signed_in():
 @pytest.mark.parametrize("serverless,extra", [(False, ""), (True, "&ResourceType=ServerlessCache")])
 def test_token_matches_botocores_own_presigner(serverless, extra):
     """AWS's documented Python example presigns with RequestSigner; ours must agree."""
+    session = botocore.session.Session()  # RequestSigner only keeps a weak reference to it
     signer = RequestSigner(
         ServiceId("elasticache"),
         "us-east-1",
         "elasticache",
         "v4",
         Credentials("AKIAEXAMPLE", "secret"),
-        botocore.session.Session().get_component("event_emitter"),
+        session.get_component("event_emitter"),
     )
 
     def _signature_and_date(token):
@@ -140,8 +143,16 @@ def test_from_iam_auth_wires_the_provider(serverless):
     "overrides,match",
     [
         ({"ssl": False}, "TLS"),
-        ({"cache_name": ""}, "replication_group_id"),
-        ({"cache_name": PRIMARY}, "replication_group_id"),  # the endpoint, not the ID
+        ({"cache_name": ""}, "cache_name"),
+        ({"cache_name": PRIMARY}, "'cache_name'"),  # the endpoint, not the ID
+        ({"cache_name": PRIMARY, "serverless": True}, "'cache_name'"),
+        ({"username": "not a user"}, "'username'"),
+        ({"aws_secret_access_key": None}, "aws_secret_access_key"),
+        ({"aws_access_key_id": None}, "aws_access_key_id"),
+        (
+            {"aws_access_key_id": None, "aws_secret_access_key": None, "aws_session_token": "t"},
+            "aws_session_token",
+        ),
     ],
 )
 def test_from_iam_auth_rejects_unusable_config(overrides, match):
@@ -152,6 +163,12 @@ def test_from_iam_auth_rejects_unusable_config(overrides, match):
 def test_cache_name_is_a_required_argument():
     with pytest.raises(TypeError, match="cache_name"):
         get_cache("elasticache", "from_iam_auth", host=PRIMARY, username="u", region="us-east-1")
+
+
+def test_arguments_after_region_are_keyword_only():
+    """A positional port from before cache_name existed must not be taken as the name."""
+    with pytest.raises(TypeError, match="positional"):
+        AWSElastiCacheBackend.from_iam_auth(PRIMARY, "u", "us-east-1", 6380, cache_name=CACHE)
 
 
 # ---------------------------------------------------------------------------
@@ -172,6 +189,25 @@ def test_aws_credentials_are_resolved_once_per_provider(monkeypatch):
     provider.get_credentials()
     provider.get_credentials()
     assert len(calls) == 1
+
+
+async def test_async_credentials_do_not_block_the_loop_and_resolve_once(monkeypatch, caplog):
+    """Resolving is blocking HTTP under IRSA, and a pool can open connections together."""
+    threads = []
+
+    def _resolve(self):
+        threads.append(threading.current_thread())
+        time.sleep(0.1)  # let the other connections catch up
+        return Credentials("AKIAEXAMPLE", "secret")
+
+    monkeypatch.setattr("botocore.credentials.CredentialResolver.load_credentials", _resolve)
+    provider = _provider(aws_access_key_id=None, aws_secret_access_key=None)
+    results = await asyncio.gather(*(provider.get_credentials_async() for _ in range(4)))
+
+    assert {username for username, _ in results} == {"app-user"}
+    assert len(threads) == 1
+    assert threads[0] is not threading.main_thread()
+    assert caplog.records == []  # redis-py's own fallback warns on every connection
 
 
 def test_missing_aws_credentials_have_a_clear_error(monkeypatch):
@@ -222,6 +258,7 @@ def _client(port, provider) -> aioredis.Redis:
         port=port,
         credential_provider=provider,
         retry=Retry(NoBackoff(), 1),
+        protocol=2,  # redis-py 8 defaults to RESP3, whose HELLO this server can't answer
     )
 
 
@@ -241,10 +278,11 @@ async def test_credential_failure_never_reuses_the_unauthenticated_socket(monkey
     assert commands == []
 
 
-async def test_connection_authenticates_with_the_token():
+async def test_connection_authenticates_with_the_token(caplog):
     async with _server() as (port, commands):
         async with AWSElastiCacheBackend(_client(port, _provider())) as backend:
             await backend.ping()
     command, username, token = commands[0]
     assert (command, username) == (b"AUTH", b"app-user")
     assert token.startswith(b"lyzr-uat-valkey/?Action=connect")
+    assert caplog.records == []  # redis-py used get_credentials_async, not its fallback

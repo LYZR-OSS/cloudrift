@@ -1,3 +1,6 @@
+import asyncio
+import threading
+
 import redis.asyncio as aioredis
 from redis.credentials import CredentialProvider
 from redis.exceptions import AuthenticationError
@@ -72,6 +75,7 @@ class AWSElastiCacheBackend(_RedisMixin, CacheBackend):
         host: str,
         username: str,
         region: str,
+        *,
         cache_name: str,
         port: int = 6379,
         db: int = 0,
@@ -103,8 +107,8 @@ class AWSElastiCacheBackend(_RedisMixin, CacheBackend):
             ssl: Must stay ``True`` — ElastiCache requires TLS for IAM auth.
             ssl_ca_certs: Optional path to the CA bundle (PEM).
             aws_access_key_id: Optional explicit AWS access key.
-            aws_secret_access_key: Optional explicit AWS secret key.
-            aws_session_token: Optional STS session token.
+            aws_secret_access_key: Optional explicit AWS secret key; set both or neither.
+            aws_session_token: Optional STS session token for that key pair.
             profile_name: Optional named AWS credentials profile.
             serverless: Set for a serverless cache; its token differs. Serverless
                 runs in cluster mode and this client does not, so commands and
@@ -113,7 +117,8 @@ class AWSElastiCacheBackend(_RedisMixin, CacheBackend):
                 documented on ``resilient_client_kwargs``.
 
         Raises:
-            ValueError: ``ssl`` is false, or ``cache_name`` is invalid.
+            ValueError: ``ssl`` is false, ``cache_name`` or ``username`` is invalid,
+                or the explicit AWS credentials are incomplete.
         """
         if not ssl:
             raise ValueError("ElastiCache IAM auth requires TLS; ssl=False is not supported.")
@@ -218,16 +223,41 @@ class _ElastiCacheIAMProvider(CredentialProvider):
         from botocore.session import Session
         from developer_toolkit_elasticache import ElastiCacheIAMAuthTokenProvider
 
-        session = Session(profile=profile_name)
-        if aws_access_key_id or aws_secret_access_key:
-            session.set_credentials(aws_access_key_id, aws_secret_access_key, aws_session_token)
+        if not cache_name:
+            raise ValueError("ElastiCache IAM auth requires cache_name.")
+        explicit = aws_access_key_id or aws_secret_access_key or aws_session_token
+        if explicit and not (aws_access_key_id and aws_secret_access_key):
+            raise ValueError(
+                "Explicit AWS credentials need both aws_access_key_id and aws_secret_access_key"
+                " (aws_session_token is optional and cannot be used alone)."
+            )
+
+        self._session = Session(profile=profile_name)
+        self._resolve_lock = threading.Lock()
+        if explicit:
+            self._session.set_credentials(
+                aws_access_key_id, aws_secret_access_key, aws_session_token
+            )
         name_arg = "serverless_cache_name" if serverless else "replication_group_id"
-        self._tokens = ElastiCacheIAMAuthTokenProvider(
-            user_id=username, region=region, session=session, **{name_arg: cache_name}
-        )
+        try:
+            self._tokens = ElastiCacheIAMAuthTokenProvider(
+                user_id=username, region=region, session=self._session, **{name_arg: cache_name}
+            )
+        except ValueError as e:
+            # The toolkit names its own parameters; name the ones our caller passed.
+            message = str(e).replace(name_arg, "cache_name").replace("user_id", "username")
+            raise ValueError(message) from e
+
+    async def get_credentials_async(self) -> tuple[str, str]:
+        # In a thread: resolving or refreshing AWS credentials is blocking HTTP.
+        return await asyncio.to_thread(self.get_credentials)
 
     def get_credentials(self) -> tuple[str, str]:
         try:
+            # botocore locks refreshes but not the first resolution, which
+            # connections opened together would otherwise each repeat.
+            with self._resolve_lock:
+                self._session.get_credentials()
             return self._tokens.user_id, self._tokens.get_token()
         except Exception as e:
             # Must be a redis-py exception: on any other type redis-py keeps the
