@@ -1,5 +1,9 @@
+import asyncio
+import threading
+
 import redis.asyncio as aioredis
 from redis.credentials import CredentialProvider
+from redis.exceptions import AuthenticationError
 
 from cloudrift.cache.base import CacheBackend, _RedisMixin, resilient_client_kwargs
 from cloudrift.core.exceptions import CacheConnectionError
@@ -10,7 +14,7 @@ class AWSElastiCacheBackend(_RedisMixin, CacheBackend):
 
     Use one of the class methods to construct:
     - ``from_auth_token`` — Redis AUTH token (ElastiCache auth token / password)
-    - ``from_iam_auth``   — IAM-based authentication (ElastiCache Redis 7+, SigV4)
+    - ``from_iam_auth``   — IAM-based authentication (Valkey 7.2+ / Redis OSS 7.0+, SigV4)
     - ``from_tls_cert``   — mTLS with client certificate and key files
     """
 
@@ -71,6 +75,8 @@ class AWSElastiCacheBackend(_RedisMixin, CacheBackend):
         host: str,
         username: str,
         region: str,
+        *,
+        cache_name: str,
         port: int = 6379,
         db: int = 0,
         ssl: bool = True,
@@ -80,32 +86,46 @@ class AWSElastiCacheBackend(_RedisMixin, CacheBackend):
         aws_session_token: str | None = None,
         profile_name: str | None = None,
         decode_responses: bool = False,
+        serverless: bool = False,
         **client_kwargs,
     ) -> "AWSElastiCacheBackend":
-        """Connect using IAM-based authentication (ElastiCache Redis 7+ with IAM enabled).
+        """Connect using IAM authentication (Valkey 7.2+ or Redis OSS 7.0+).
 
         A short-lived SigV4 token is generated at connection time and refreshed
-        automatically on reconnect via a ``CredentialProvider``.
+        automatically on reconnect via :class:`_ElastiCacheIAMProvider`.
+        The caller's AWS identity needs ``elasticache:Connect`` on both the
+        cache and the ElastiCache user.
 
         Args:
-            host: ElastiCache primary endpoint hostname.
-            username: Redis ACL username that maps to an IAM identity.
+            host: ElastiCache endpoint hostname. Only connected to, never signed.
+            username: ElastiCache IAM-enabled user (its name and ID must be identical).
             region: AWS region (e.g. ``us-east-1``).
+            cache_name: Replication group ID, or the cache name if *serverless*.
+                This is what the token is signed for.
             port: Redis port (default 6379).
             db: Database index (default 0).
-            ssl: Enable TLS (default ``True``; required for IAM auth).
+            ssl: Must stay ``True`` — ElastiCache requires TLS for IAM auth.
             ssl_ca_certs: Optional path to the CA bundle (PEM).
             aws_access_key_id: Optional explicit AWS access key.
-            aws_secret_access_key: Optional explicit AWS secret key.
-            aws_session_token: Optional STS session token.
+            aws_secret_access_key: Optional explicit AWS secret key; set both or neither.
+            aws_session_token: Optional STS session token for that key pair.
             profile_name: Optional named AWS credentials profile.
+            serverless: Set for a serverless cache; its token differs. Serverless
+                runs in cluster mode and this client does not, so commands and
+                pipelines spanning several keys can fail with ``CROSSSLOT``.
             **client_kwargs: Overrides for the connection-resilience defaults
                 documented on ``resilient_client_kwargs``.
+
+        Raises:
+            ValueError: ``ssl`` is false, ``cache_name`` or ``username`` is invalid,
+                or the explicit AWS credentials are incomplete.
         """
+        if not ssl:
+            raise ValueError("ElastiCache IAM auth requires TLS; ssl=False is not supported.")
         try:
             provider = _ElastiCacheIAMProvider(
-                host=host,
-                port=port,
+                cache_name=cache_name,
+                serverless=serverless,
                 username=username,
                 region=region,
                 aws_access_key_id=aws_access_key_id,
@@ -125,6 +145,8 @@ class AWSElastiCacheBackend(_RedisMixin, CacheBackend):
                 ),
             )
             return cls(client)
+        except ValueError:
+            raise  # caller misconfiguration, already explained
         except Exception as e:
             raise CacheConnectionError(f"Failed to connect to ElastiCache (IAM): {e}") from e
 
@@ -175,78 +197,70 @@ class AWSElastiCacheBackend(_RedisMixin, CacheBackend):
 
 
 # ---------------------------------------------------------------------------
-# Internal helpers
+# IAM token credentials
 # ---------------------------------------------------------------------------
 
+
 class _ElastiCacheIAMProvider(CredentialProvider):
-    """Generates and refreshes a SigV4-signed IAM auth token for ElastiCache Redis 7+."""
+    """Feeds redis-py a fresh ElastiCache IAM token for each new connection.
+
+    AWS's toolkit does the signing. The botocore session is built once, so AWS
+    credentials are resolved once and then refreshed only when they near expiry.
+    """
 
     def __init__(
         self,
-        host: str,
-        port: int,
+        *,
+        cache_name: str,
         username: str,
         region: str,
+        serverless: bool = False,
         aws_access_key_id: str | None = None,
         aws_secret_access_key: str | None = None,
         aws_session_token: str | None = None,
         profile_name: str | None = None,
     ) -> None:
-        self._host = host
-        self._port = port
-        self._username = username
-        self._region = region
-        self._access_key = aws_access_key_id
-        self._secret_key = aws_secret_access_key
-        self._session_token = aws_session_token
-        self._profile_name = profile_name
+        from botocore.session import Session
+        from developer_toolkit_elasticache import ElastiCacheIAMAuthTokenProvider
+
+        if not cache_name:
+            raise ValueError("ElastiCache IAM auth requires cache_name.")
+        explicit = aws_access_key_id or aws_secret_access_key or aws_session_token
+        if explicit and not (aws_access_key_id and aws_secret_access_key):
+            raise ValueError(
+                "Explicit AWS credentials need both aws_access_key_id and aws_secret_access_key"
+                " (aws_session_token is optional and cannot be used alone)."
+            )
+
+        self._session = Session(profile=profile_name)
+        self._resolve_lock = threading.Lock()
+        if explicit:
+            self._session.set_credentials(
+                aws_access_key_id, aws_secret_access_key, aws_session_token
+            )
+        name_arg = "serverless_cache_name" if serverless else "replication_group_id"
+        try:
+            self._tokens = ElastiCacheIAMAuthTokenProvider(
+                user_id=username, region=region, session=self._session, **{name_arg: cache_name}
+            )
+        except ValueError as e:
+            # The toolkit names its own parameters; name the ones our caller passed.
+            message = str(e).replace(name_arg, "cache_name").replace("user_id", "username")
+            raise ValueError(message) from e
+
+    async def get_credentials_async(self) -> tuple[str, str]:
+        # In a thread: resolving or refreshing AWS credentials is blocking HTTP.
+        return await asyncio.to_thread(self.get_credentials)
 
     def get_credentials(self) -> tuple[str, str]:
-        token = _generate_iam_token(
-            host=self._host,
-            port=self._port,
-            username=self._username,
-            region=self._region,
-            aws_access_key_id=self._access_key,
-            aws_secret_access_key=self._secret_key,
-            aws_session_token=self._session_token,
-            profile_name=self._profile_name,
-        )
-        return self._username, token
-
-
-def _generate_iam_token(
-    host: str,
-    port: int,
-    username: str,
-    region: str,
-    aws_access_key_id: str | None = None,
-    aws_secret_access_key: str | None = None,
-    aws_session_token: str | None = None,
-    profile_name: str | None = None,
-) -> str:
-    """Generate a short-lived SigV4-signed token for ElastiCache IAM auth.
-
-    Tokens are valid for 15 minutes; redis-py re-calls ``get_credentials()``
-    on each new connection, ensuring tokens stay fresh.
-    """
-    import boto3
-    import botocore.auth
-    import botocore.awsrequest
-
-    session = boto3.Session(
-        profile_name=profile_name,
-        region_name=region,
-        aws_access_key_id=aws_access_key_id,
-        aws_secret_access_key=aws_secret_access_key,
-        aws_session_token=aws_session_token,
-    )
-    credentials = session.get_credentials().get_frozen_credentials()
-
-    url = f"https://{host}:{port}/?Action=connect&User={username}"
-    request = botocore.awsrequest.AWSRequest(method="GET", url=url)
-    signer = botocore.auth.SigV4QueryAuth(credentials, "elasticache", region, expires=900)
-    signer.add_auth(request)
-
-    # Redis expects the signed URL as the password (without the https:// scheme)
-    return request.url.replace("https://", "", 1)
+        try:
+            # botocore locks refreshes but not the first resolution, which
+            # connections opened together would otherwise each repeat.
+            with self._resolve_lock:
+                self._session.get_credentials()
+            return self._tokens.user_id, self._tokens.get_token()
+        except Exception as e:
+            # Must be a redis-py exception: on any other type redis-py keeps the
+            # connected but unauthenticated socket in the pool, and the next
+            # command runs on it as the default user.
+            raise AuthenticationError(f"Failed to generate ElastiCache IAM token: {e}") from e
